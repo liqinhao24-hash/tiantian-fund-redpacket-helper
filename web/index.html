@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="local-key" content="__LOCAL_KEY__" />
+    <meta name="color-scheme" content="light dark" />
+    <title>天天基金红包助手</title>
+    <link rel="icon" href="/icon.svg" />
+    <script src="/app.js"></script>
+    <script defer src="/review-badge.js"></script>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <div class="top wrap">
+        <a href="#today" class="brand" data-do="home"><img src="/icon.svg" width="36" height="36" alt="" />天天基金红包助手</a>
+        <nav aria-label="主导航" id="nav"></nav>
+        <div class="tools">
+          <div class="theme" role="group" aria-label="外观">
+            <button id="themeToggle" class="icon" type="button" aria-label="切换深浅色"></button>
+            <label class="themeOptions">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m4 6 4 4 4-4" />
+              </svg>
+              <select id="themeMode" aria-label="选择外观模式" title="选择外观模式">
+                <option value="system">跟随系统</option>
+                <option value="light">浅色模式</option>
+                <option value="dark">深色模式</option>
+              </select>
+            </label>
+          </div>
+          <div class="tools" id="tools"></div>
+        </div>
+      </div>
+    </header>
+    <a href="/security" class="wrap" id="reviewNotice" hidden></a>
+    <main class="wrap" id="main"><div class="blank">正在读取本地记录…</div></main>
+    <div id="toast" role="status"></div>
+    <dialog id="drawer" aria-labelledby="dtitle"></dialog>
+  </body>
+</html>

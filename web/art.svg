@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 156 152" fill="none">
+<defs>
+<linearGradient id="panel" x1="0" y1="0" x2="0.85" y2="1"><stop stop-color="#badaff"/><stop offset="1" stop-color="#729bfc"/></linearGradient>
+<linearGradient id="page" x1="0" y1="0" x2=".7" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#deebff"/></linearGradient>
+<linearGradient id="head" x2=".9" y2="1"><stop stop-color="#80b1ff"/><stop offset=".8" stop-color="#3368ed"/></linearGradient>
+<linearGradient id="stamp" x2=".65" y2=".94"><stop stop-color="#66d9be"/><stop offset="1" stop-color="#10b08a"/></linearGradient>
+<linearGradient id="ring"><stop stop-color="#dde8ff"/><stop offset=".4" stop-color="#fff"/><stop offset="1" stop-color="#afc5f4"/></linearGradient>
+<filter id="blur" x="-50%" width="200%" y="-100%" height="300%"><feGaussianBlur stdDeviation="6"/></filter>
+</defs>
+<ellipse cx="81" cy="126" rx="53" ry="9" fill="#245dce" opacity=".16" filter="url(#blur)"/>
+<g transform="translate(35 23) rotate(12 45 48) skewX(-4)">
+<rect x="6" y="6" width="90" height="92" rx="15" fill="url(#panel)"/>
+<rect y="4" width="90" height="90" rx="14" fill="#c6dbff"/>
+<rect y="1" width="90" height="90" rx="14" fill="url(#page)" stroke="#fff" stroke-width="1.5"/>
+<path d="M0 15Q0 1 14 1H76Q90 1 90 15V30H0Z" fill="url(#head)"/>
+<g fill="#2b58c5"><circle cx="22" cy="13" r="6"/><circle cx="67" cy="13" r="6"/></g>
+<g fill="url(#ring)"><rect x="18" y="-6" width="8" height="22" rx="4"/><rect x="63" y="-6" width="8" height="22" rx="4"/></g>
+<path d="M32 44H58V50L43 79H32L47 53H32Z" fill="url(#head)"/>
+</g>
+<circle cx="115" cy="113" r="20" fill="#125fc1" opacity=".2" filter="url(#blur)"/>
+<circle cx="114" cy="108" r="20" fill="#059478"/>
+<circle cx="113" cy="106" r="20" fill="url(#stamp)" stroke="#baffed" stroke-width="1.4"/>
+<path d="m104.5 106 6 6 11-13" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="4.5"/>
+<path d="M24 25q0 10 9 10-9 0-9 10 0-10-9-10 9 0 9-10" fill="#7daaff"/>
+<path d="M134 22q0 8 8 8-8 0-8 8 0-8-8-8 8 0 8-8" fill="#ffbf53"/>
+<circle cx="15" cy="101" r="3" fill="#83acff"/>
+</svg>

@@ -1,0 +1,65 @@
+# Personal exports, account cache and credentials
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.pem
+*.key
+.env
+.env.*
+*.local.*
+.ttskill/
+.codex/
+FundDayOpen/
+FundDay/
+SKILL.md
+天天基金持仓*
+*流水*.json
+*流水*.html
+天天基金参数手册/
+验收复查*/
+exports/
+private/
+screenshots/
+*.har
+
+# Development and system files
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage
+node_modules/
+.DS_Store
+._*
+*.zip
+
+# Machine-specific installation records, authorization state and backups
+package_inventory.json
+ttskill-guard.sh
+*.plist
+backups/
+*.bak
+*.sqlite3-*
+*token*.json
+*auth*.json
+*.p12
+*.pfx
+*.mobileprovision
+
+# Windows runtime, local account state and diagnostics
+state/
+*.dpapi
+*.pyd
+*.exe
+*.dll
+*.lnk
+*.dmp
+*.reg
+
+# Local review state and signing material
+.fundday-maintainer/
+reviews/
+fundday-review-input*.json
+reviewed.json
+signed.json

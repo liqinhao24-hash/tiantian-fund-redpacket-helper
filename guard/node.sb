@@ -1,0 +1,13 @@
+(allow file-read* (subpath (param "BUNDLE")))
+(allow file-read* (literal (param "DATA")) (subpath (param "ROUTE")))
+(allow file-read-metadata (subpath (param "DATA")))
+(allow file-write-create (literal (param "DATA") (param "ROUTE") (param "SKILLS") (param "TEMP") (param "AUTH") (param "CACHE") (param "LOGS") (param "CONFIG")))
+
+; The pinned command is a shell launcher that resolves its own symlink.
+(allow file-read* (literal (param "ENTRY") "/bin/sh" "/bin/bash" "/usr/bin/dirname" "/usr/bin/readlink"))
+(allow file-read-metadata (path-ancestors (param "ENTRY")))
+(allow process-fork)
+(allow process-exec (literal "/bin/sh" "/bin/bash" "/usr/bin/dirname" "/usr/bin/readlink" (param "LAUNCHER") (param "ENTRY")))
+(allow file-map-executable (literal "/bin/sh" "/bin/bash" "/usr/bin/dirname" "/usr/bin/readlink"))
+
+(allow file-read* (literal "/private/var/select/sh"))

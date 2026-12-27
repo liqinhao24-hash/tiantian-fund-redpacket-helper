@@ -1,0 +1,7 @@
+(allow file-read* file-map-executable (subpath (param "PYROOT")))
+(allow file-read* (literal (param "APP")))
+(allow file-read-metadata (subpath (param "APP")))
+(allow file-read-metadata (path-ancestors (param "APP")) (path-ancestors (param "ROOT")) (literal (param "ROOT")))
+(allow file-write-create (literal (param "ROOT")))
+(allow file-read* file-write* (literal (param "DB") (param "JOURNAL") (param "WAL") (param "SHM")))
+(allow network-bind network-inbound (local ip "localhost:18373"))

@@ -1,0 +1,2 @@
+(allow network-bind network-inbound (local ip "localhost:8765"))
+(allow file-read* file-write* (literal (param "LOCK")))
