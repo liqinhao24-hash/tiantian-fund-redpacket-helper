@@ -275,6 +275,31 @@ fetch('https://example.invalid/').then(r=>r.text()).then(body=>console.log(body)
             thread.join(3)
             self.assertEqual("".join(session.out["stdout"]).splitlines(), ["synthetic", "ok"])
 
+    def test_visible_tabs_share_one_notice_rpc_and_reopen_with_a_new_view(self):
+        peer = Mock()
+        peer.call.side_effect = [{"view": True}, {"progress": "核对中"}, None,
+                                 {"view": True}, {"clock": "2026-06-10T15:00:00+08:00"},
+                                 {"view": True}]
+        service = live.ServiceProxy(peer)
+        first = service.notices(lambda: True)
+        second = service.notices(lambda: True)
+        self.assertEqual(next(first), {"view": True})
+        self.assertEqual(next(second), {"view": True})
+        self.assertEqual(next(second), {"progress": "核对中"})
+        self.assertEqual(next(first), {"progress": "核对中"})
+        self.assertIsNone(next(first))
+        self.assertIsNone(next(second))
+        self.assertEqual(next(first), {"view": True})
+        self.assertIn("clock", next(first))
+        self.assertEqual(next(second), {"view": True})
+        first.close()
+        second.close()
+        reopened = service.notices(lambda: True)
+        self.assertEqual(next(reopened), {"view": True})
+        reopened.close()
+        self.assertEqual([c.args[0] for c in peer.call.call_args_list],
+                         [{"op": "notice", "reset": r} for r in (True, False, False, False, False, True)])
+
     def test_calculation_worker_and_proxy_use_only_anonymous_pipes(self):
         import sys
         state = self.root / "state"
@@ -306,6 +331,10 @@ with patch.object(pathlib.Path, 'read_bytes', side_effect=PermissionError):
                 self.assertTrue(peer.call({"op":"start"}, 6))
                 service = live.ServiceProxy(peer)
                 self.assertTrue(service.login)
+                notices = service.notices(lambda: True)
+                self.assertEqual(next(notices), {"view": True})
+                notices.close()
+                self.assertFalse(service.start("manual"))
                 self.assertIsNone(service.info()["data"])
                 self.assertEqual(len(messages), 1)
                 self.assertEqual(marker.read_text(), "untouched")

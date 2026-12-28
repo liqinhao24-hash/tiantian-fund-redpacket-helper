@@ -7,6 +7,7 @@ from threading import Thread
 from unittest import TestCase
 from unittest.mock import patch
 
+import demo
 import server
 
 
@@ -46,6 +47,8 @@ class ModeTests(TestCase):
             self.assertEqual(status, 200)
             sample = json.loads(payload)
             self.assertIs(sample["demo"], True)
+            self.assertEqual(sample["data"]["audit"], {"funds": 4, "lots": 7, "flagged": []})
+            self.assertEqual(self.request("GET", "/api/events", headers), (204, ""))
             self.assertEqual(len(sample["data"]["funds"]), 4)
             self.assertEqual(sample["data"]["position"]["remaining"], 4485)
             self.assertTrue(all(f["name"].startswith("演示") for f in sample["data"]["funds"]))
@@ -81,6 +84,22 @@ class ModeTests(TestCase):
             service.return_value.start.assert_called_once_with("manual")
             sample.assert_not_called()
 
+    def test_events_are_authenticated_and_bound_to_the_live_server(self):
+        with patch("server.Service") as service:
+            headers = self.start_server(live=True)
+            foreign = dict(headers, Origin="https://example.org")
+            for invalid in (None, foreign, dict(headers, **{"X-Fund-Day": "invalid"})):
+                self.assertEqual(self.request("GET", "/api/events", invalid)[0], 403)
+            service.return_value.notices.assert_not_called()
+            service.return_value.notices.return_value = [{"view": True}, None, {"progress": "核对中"}]
+            status, body = self.request("GET", "/api/events", headers)
+            self.assertEqual(status, 200)
+            self.assertEqual([json.loads(line) for line in body.splitlines() if line],
+                             [{"view": True}, {"progress": "核对中"}])
+            service.return_value.info.assert_not_called()
+            service.return_value.start.return_value = False
+            self.assertEqual(self.request("POST", "/api/refresh", headers), (204, ""))
+
     def test_health_identifies_mode_without_reading_account_or_page(self):
         with patch("server.Service") as service:
             self.start_server(live=True)
@@ -99,6 +118,7 @@ class AuthorizationTests(TestCase):
             mocked = patch(name)
             setattr(self, name.split(".")[-1] + "_mock", mocked.start())
             self.addCleanup(mocked.stop)
+        self.synchronize_mock.return_value = demo.portfolio()
 
     def test_already_authorized_in_another_window_skips_login(self):
         self.account_mock.return_value = "demo-owner"

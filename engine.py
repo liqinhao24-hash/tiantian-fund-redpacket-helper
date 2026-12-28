@@ -73,7 +73,7 @@ class Market:
 
 
 def fee_text(value):
-    return (
+    text = (
         re.sub(r"\s+|持有期限|持有时间|且|，", "", str(value or ""))
         .replace("大于等于", "≥")
         .replace("小于等于", "≤")
@@ -81,40 +81,57 @@ def fee_text(value):
         .replace("<=", "≤")
         .replace("小于", "<")
     )
+    # A leading inclusive upper bound counts whole calendar days. Keep the
+    # reversed lower bound in "7天 ≤ 持有期限" distinct from "持有期限 ≤ 6天".
+    text = re.sub(r"^≤(\d{1,3})天", lambda m: f"<{int(m[1]) + 1}天", text)
+    return re.sub(r"(\d+)天≤", r"≥\1天", text)
 
 
-def fee_schedule(rule):
+def checked_fees(rule):
     """Validate a contiguous day ladder against both sources before quoting a rate."""
     fees = rule.get("fees") or []
+    if not fees:
+        return [], "未返回赎回费率"
+    if not isinstance(fees, list):
+        return [], "无法识别赎回费率格式"
     public = fee_text(rule.get("publicFees"))
-    public = re.sub(r"(\d+)天≤", r"≥\1天", public)
+    if not public:
+        return [], "缺少公开赎回费率，无法交叉核对"
     ladder = []
     lower = 0
     for i, tier in enumerate(fees):
         if not isinstance(tier, dict) or tier.get("money"):
-            return []
-        term = re.sub(r"(\d+)天≤", r"≥\1天", fee_text(tier.get("time")))
+            return [], "无法识别赎回费率分档"
+        term = fee_text(tier.get("time"))
         rate = str(tier.get("rate") or "").strip()
         if not re.fullmatch(r"\d+(?:\.\d+)?%", rate):
-            return []
+            return [], "无法识别赎回费率格式"
         percent = Decimal(rate[:-1])
         m = re.fullmatch(r"(?:≥(\d{1,3})天)?(?:<(\d{1,3})天)?", term)
-        if not m or not term or int(m[1] or 0) != lower:
-            return []
+        if not m or not term:
+            return [], "无法识别赎回费率的持有期限"
+        if int(m[1] or 0) != lower:
+            return [], "赎回费率分档不连续或重叠"
         upper = int(m[2]) if m[2] else None
         if upper is None:
             if i != len(fees) - 1 or percent or not lower:
-                return []
+                return [], "免赎期限或最终费率待核实"
         elif not (lower < upper <= 730 and 0 < percent <= 100):
-            return []
+            return [], "赎回费率或期限超出可核实范围"
         # Do not confuse <7 days with the upper bound of a different bracket.
         match = re.match(re.escape(term) + r"(\d+(?:\.\d+)?)%", public)
         if not match or Decimal(match[1]) != percent:
-            return []
+            return [], "平台费率与公开档案未能匹配"
         public = public[match.end() :]
         ladder.append((lower, rate))
         lower = upper
-    return ladder if lower is None and not re.match("[≥<]", public) else []
+    if lower is not None or re.match("[≥<≤]", public):
+        return [], "赎回费率分档不完整或未能匹配"
+    return ladder, None
+
+
+def fee_schedule(rule):
+    return checked_fees(rule)[0]
 
 
 def fee_days(rule):
@@ -168,7 +185,7 @@ def flat_zero_fee(rule):
         not tier.get("money")
         and not tier.get("time")
         and re.fullmatch(r"0(?:\.0+)?%", str(tier.get("rate")).strip())
-        and re.fullmatch(r"(?:---\s*)?0(?:\.0+)?%", (rule.get("publicFees") or "").strip())
+        and re.fullmatch(r"(?:---\s*)?0(?:\.0+)?%", str(rule.get("publicFees") or "").strip())
     )
 
 
@@ -264,6 +281,23 @@ def redemption_plans(lots, cap, eligible, dated, available, minimum, keep):
         carry += added - qty
     if available:
         yield allocate("small", available)
+
+
+def separate_plans(lots, rows, minimum):
+    """Estimate whole batches after reconciling their sum to available shares."""
+    for i, (lot, item) in enumerate(zip(lots, rows, strict=True)):
+        qty = lot["left"]
+        # A tail on a different balance neither meets this batch's minimum
+        # nor establishes how many shares must remain in the selected balance.
+        day = None
+        if qty < minimum or qty != cents(qty):
+            kind = "small"
+        else:
+            kind = "ready" if item["eligible"] else "wait"
+            if kind == "wait":
+                day = date.fromisoformat(item["early"])
+        yield dict(kind=kind, day=day, qty=qty, parts=[dict(lot=i, qty=float(qty))],
+                   carry=0, batch=i)
 
 
 def reconstruct(trades):
@@ -447,7 +481,7 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
     name = row["fundName"]
     rule = row.get("rule", {})
     sh = row.get("shares", {})
-    ladder = fee_schedule(rule)
+    ladder, fee_issue = checked_fees(rule)
     days = ladder[-1][0] if ladder else None
     lag = rule.get("lag")
     nav = amount(sh.get("reference_nav")) or amount(rule.get("nav")) or ZERO
@@ -514,15 +548,15 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
     if app_check and not locked and not staged:
         issues.append("需要在天天基金核实")
     accounts = sh.get("share_account_count")
-    if (av or (staged and accounts)) and (type(accounts) is not int or accounts != 1):
-        issues.append(
-            "多个份额账户，需分账户核实"
-            if type(accounts) is int and accounts > 1
-            else "份额账户数量待核实"
-        )
     banks = sh.get("bank_account_count")
-    if (av or (staged and banks)) and banks is not None and (type(banks) is not int or banks != 1):
+    multiple = any(type(n) is int and n > 1 for n in (accounts, banks))
+    separate = multiple and not holdproduct and sh.get("scope") == "all_share_accounts"
+    if (av or (staged and accounts)) and (type(accounts) is not int or accounts < 1):
+        issues.append("份额账户数量待核实")
+    if (av or (staged and banks)) and banks is not None and (type(banks) is not int or banks < 1):
         issues.append("关联银行卡数量待核实")
+    if multiple and not separate and (av or staged):
+        issues.append("可赎分期需分账户核实" if staged else "份额查询范围待核实")
     if sh.get("scope") not in (None, "all_share_accounts", "current_redeemable_stages"):
         issues.append("份额查询范围待核实")
     if sh.get("has_on_way") and not pending:
@@ -556,7 +590,7 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
         days = None
         issues.append("特殊开放规则，以产品实际开放为准")
     if days is None and not holdproduct:
-        issues.append("费率分档待核实")
+        issues.append(fee_issue)
     if not rule.get("fifo") or lag not in (1, 2, 3):
         issues.append("确认时点或份额顺序待核实")
     if minimum is None:
@@ -654,6 +688,13 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
         out.append(item)
     raw = min(eligible, usable)
     cap = order_cap(raw, usable, minimum, keep)
+    if not separate and raw > 0 and raw < usable and keep is None:
+        issues.append("部分赎回最低保留份额未知")
+    if separate and not issues:
+        schedule = list(separate_plans(lots, out, minimum))
+        cap = sum((p["qty"] for p in schedule if p["kind"] == "ready"), ZERO)
+    else:
+        schedule = redemption_plans(lots, cap, raw, dated, usable, minimum, keep)
     needs_refresh = stale and cap > 0
     review_open = staged and cap > 0 and (
         stale or locked or app_check or after_hours
@@ -661,11 +702,9 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
         or held not in (total, eligible + reserved, eligible)
         or any(item.get("provisional") and item.get("eligible") for item in out)
     )
-    if raw > 0 and raw < usable and keep is None:
-        issues.append("部分赎回最低保留份额未知")
     if not issues:
         # Reserve today's shares even on a stale snapshot so future dates never count them twice.
-        for plan in redemption_plans(lots, cap, raw, dated, usable, minimum, keep):
+        for plan in schedule:
             qty = plan["qty"]
             plan["qty"] = float(qty)
             if sync:
@@ -692,7 +731,12 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
                     plan["appEstimate"] = True
             elif plan["kind"] == "ready":
                 if stale:
+                    if separate:
+                        plan.update(kind="check", refresh=True, value=None)
+                        plans.append(plan)
                     continue
+                if separate:
+                    plan["value"] = money(qty * nav) if nav else None
                 for part in plan["parts"]:
                     out[part["lot"]]["portion"] = part["qty"]
             elif plan["kind"] == "wait":
@@ -725,7 +769,7 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
         if not any(p.get("canApply") for p in plans):
             for item in out:
                 item["estimatedRate"] = None
-    elif not staged:
+    elif not staged and not separate:
         add_early_estimates(lots, out, ladder, market, now, lag, nav, usable, minimum, keep)
     if row.get("unmatched") and all(t["type"] == "买入" and t["qty"] for t in pending):
         state, reason = "pending", issues[0]
@@ -746,13 +790,16 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
         state, reason = "ready", ("可用份额均达标" if cap == usable else "部分达标，勿超出免赎份额")
     elif raw > 0:
         state = "small"
-        reason = (
+        reason = "单笔份额未满足起赎要求" if separate else (
             f"达标 {raw:,.2f} 份，最低 {minimum:,.2f} 份" if raw < minimum else "未达到最低保留份额"
         )
     elif staged:
         state, reason = "locked", "持有期内不可赎回，解锁后免赎回费"
     else:
         state, reason = "wait", "未满免赎期限"
+    free_value = money(cap * nav) if nav else None
+    if separate and cap and nav:
+        free_value = float(sum(num(p["value"]) for p in plans if p["kind"] == "ready"))
     return {
         "code": code,
         "name": name,
@@ -764,7 +811,8 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
         "balance": balance,
         "cap": float(cap),
         "eligible": float(eligible),
-        "freeValue": money(cap * nav) if nav else None,
+        "freeValue": free_value,
+        "separate": separate,
         "nav": float(nav) if nav else None,
         "navDate": sh.get("reference_nav_date") or rule.get("navDate"),
         "min": str(minimum) if minimum is not None else None,
@@ -778,7 +826,8 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
         "reason": reason,
         "issues": list(dict.fromkeys(issues)),
         "days": days,
-        "fees": rule.get("fees", []),
+        "fees": [t for t in rule["fees"] if isinstance(t, dict)]
+                if isinstance(rule.get("fees"), list) else [],
         "trade": str(trade),
         "confirm": str(conf) if lag else None,
         "arrival": {} if issues or stale or sync or (staged and not cap) else arrival_dates(rule, market, today, conf),
@@ -788,6 +837,122 @@ def one_fund(row, trades, market, now, stale, snapshot_day=None):
         "checked": rule.get("checked"),
         "category": rule.get("risk", "基金"),
     }
+
+
+def audit_plans(f, stale, today):
+    """Cross-check the projected rows against the unsold lots, before any roll-up."""
+    lots, plans = f["lots"], f["plans"]
+    if f["unmatched"]:
+        return None
+    if not lots and not plans and not f["available"] and not f["cap"]:
+        # A pending purchase or a full exit can explain the whole book. Do
+        # not let just any pending order mask an unrelated missing balance.
+        amounts = [t["qty"] if t["type"] == "买入" else t["value"] for t in f["pending"]]
+        if (f["book"] is not None and None not in amounts
+                and abs(num(f["book"]) - sum(map(num, amounts), ZERO)) <= Decimal("0.02")):
+            return None
+    volumes = [num(lot["volume"]) for lot in lots]
+    remaining = sum(volumes, ZERO)
+    totals = dict.fromkeys(("ready", "wait", "small", "check"), ZERO)
+    used = [ZERO] * len(lots)
+    ready = [ZERO] * len(lots)
+    errors, warnings, gaps = [], [], []
+    blocked = bool(f["issues"]) and not plans
+    if (not blocked and not f["staged"] and f["available"] is not None
+            and num(f["available"]) != remaining):
+        errors.append("批次剩余合计与平台可用份额不符")
+    # An expired view intentionally hides the former ready row. A blocked fund
+    # still needs a visible reason, without claiming that the queue lost it.
+    refresh_only = {"等待刷新后核对份额", "刷新后核对开放份额", CONFIRM_MISMATCH}
+    warnings.extend(issue for issue in f["issues"] if not (stale and issue in refresh_only)
+                    and not (issue == "请在天天基金 App 核实可赎份额"
+                             and any(p.get("appEstimate") for p in plans)))
+    if not lots:
+        warnings.append("有持仓，未找到对应买入批次")
+    elif not plans and not blocked and not stale:
+        errors.append("有剩余份额但没有免赎计划")
+    if not f["nav"] and lots:
+        warnings.append("缺少参考净值，暂不估算金额")
+
+    calendar_plans = []
+    for p in plans:
+        kind = p.get("kind") if isinstance(p, dict) else None
+        if kind not in totals or not isinstance(p.get("parts"), list) or not p["parts"]:
+            errors.append("计划缺少有效的批次明细")
+            continue
+        if kind == "wait" and not p.get("sync"):
+            calendar_plans.append(p)
+        allocated = ZERO
+        for part in p["parts"]:
+            i = part.get("lot") if isinstance(part, dict) else None
+            qty = amount(part.get("qty"), "份") if isinstance(part, dict) else None
+            if type(i) is not int or not 0 <= i < len(lots) or not qty:
+                errors.append("计划引用的批次或份额无效")
+                continue
+            used[i] += qty
+            allocated += qty
+            if kind == "ready":
+                ready[i] += qty
+            if kind == "wait" and (not isinstance(p.get("day"), str)
+                                   or p["day"] < lots[i].get("early", "")
+                                   or p["day"] < str(today) or p.get("code") != f["code"]):
+                errors.append("等待计划的日期缺失或早于免赎时间")
+        if allocated != amount(p.get("qty"), "份"):
+            errors.append("计划份额与所列批次合计不符")
+        totals[kind] += allocated
+
+    for i, (qty, assigned) in enumerate(zip(volumes, used)):
+        delta = qty - assigned
+        if delta > 0 and (blocked or (stale and lots[i].get("eligible"))):
+            totals["check"] += delta
+        elif delta:
+            errors.append("剩余批次未完整排期" if delta > 0 else "同一批次份额重复计入")
+            gaps.append(dict(lot=i, difference=float(delta)))
+        if ready[i] != num(lots[i]["portion"]):
+            errors.append("批次免赎份额与当前计划不符")
+    if totals["ready"] != num(f["cap"]):
+        errors.append("当前免赎合计与计划不符")
+    if calendar_plans != f["events"]:
+        errors.append("等待计划与赎回日历不符")
+
+    # Recompute eligibility from confirmation dates and the minimum, independent
+    # of the generated eligible flags. A valid carried tail is not a missing order.
+    if (lots and not stale and not f["issues"] and f["status"] != "sync"
+            and f["days"] and f["confirm"]):
+        confirm = date.fromisoformat(f["confirm"])
+        minimum = num(f["min"], None)
+        if f["staged"]:
+            mature = [q if l["unlock"] <= str(today) else ZERO for l, q in zip(lots, volumes)]
+        else:
+            mature = [qty if (confirm - date.fromisoformat(lot["date"])).days >= f["days"]
+                      and f["trade"] > lot["date"] else ZERO for lot, qty in zip(lots, volumes)]
+        if f["separate"]:
+            expected = [q if minimum is not None and q >= minimum and q == cents(q) else ZERO
+                        for q in mature]
+        else:
+            left = order_cap(sum(mature, ZERO), remaining, minimum, num(f["keep"], None))
+            expected = []
+            for q in mature:
+                expected.append(min(q, left))
+                left -= expected[-1]
+        if any(a < b for a, b in zip(ready, expected)):
+            errors.append("已达标的份额未列入可免赎计划")
+        if any(a > b for a, b in zip(ready, expected)):
+            errors.append("可免赎计划超出批次达标份额")
+    if errors:
+        # Quarantine only this fund. Keep the source lots and the signed gaps
+        # for inspection. No duplicate row may survive in cards or the calendar.
+        totals.update(ready=ZERO, wait=ZERO, small=ZERO, check=remaining)
+        f.update(status="review", reason=errors[0], plans=[], events=[], cap=0,
+                 freeValue=None, arrival={}, next=None, eligible=0)
+        f["issues"] = list(dict.fromkeys(errors + f["issues"]))
+        f.pop("waitingProgress", None)
+        for lot in lots:
+            lot.update(portion=0, estimatedRate=None)
+            lot.pop("earlyEstimate", None)
+    return dict(remaining=float(remaining) if lots else None,
+                **{k: float(v) for k, v in totals.items()},
+                gaps=gaps, failed=bool(errors), warnings=list(dict.fromkeys(errors + warnings)))
 
 
 def coupon_report(trades, today=None, deferred=()):
@@ -917,18 +1082,47 @@ def allocation(position, account_total):
     return {"total": money(total), "remaining": ratio("remaining"), "projected": ratio("projected")}
 
 
+SNAPSHOT_AGE = timedelta(minutes=20)
+
+
+def expired(snap, now):
+    start = datetime.fromisoformat(snap["started"])
+    return (
+        now - start > SNAPSHOT_AGE
+        or now < start
+        or start.date() != now.date()
+        or (start.hour < 15 <= now.hour)
+    )
+
+
+def plan_calendar(funds, market, today):
+    timeline = []
+    sync_events = defaultdict(list)
+    for f in funds:
+        for plan in f["plans"]:
+            if plan.get("sync") and plan["kind"] == "wait":
+                sync_events[plan["day"]].append(plan)
+    for j in range(30):
+        dt = today + j * DAY
+        timeline.append(
+            {
+                "day": str(dt),
+                "open": market.open(dt),
+                "known": market.trusted(dt, dt),
+                "events": [e for f in funds for e in f["events"] if e["day"] == str(dt)],
+                "syncEvents": sync_events[str(dt)],
+            }
+        )
+    return timeline
+
+
 def dashboard(snap, now, broken=False):
+    """Check lots and fees for a given calculation time, including a cutoff during sync."""
     start = datetime.fromisoformat(snap["started"])
     today = now.date()
     deferred = snap.get("deferred", {})
     market = Market(snap["calendar"])
-    stale = (
-        broken
-        or now - start > timedelta(minutes=20)
-        or now < start
-        or start.date() != today
-        or (start.hour < 15 <= now.hour)
-    )
+    stale = broken or expired(snap, now)
     grouped = defaultdict(list)
     for t in snap["trades"]:
         grouped[t["code"]].append(t)
@@ -975,29 +1169,16 @@ def dashboard(snap, now, broken=False):
                 if f["nav"] and t["type"] == "赎回" and t["qty"] is not None
                 else None
             )
-    timeline = []
-    sync_events = defaultdict(list)
-    for f in funds:
-        for plan in f["plans"]:
-            if plan.get("sync") and plan["kind"] == "wait":
-                sync_events[plan["day"]].append(plan)
-    for j in range(30):
-        dt = today + j * DAY
-        timeline.append(
-            {
-                "day": str(dt),
-                "open": market.open(dt),
-                "known": market.trusted(dt, dt),
-                "events": [e for f in funds for e in f["events"] if e["day"] == str(dt)],
-                "syncEvents": sync_events[str(dt)],
-            }
-        )
+        f["audit"] = audit_plans(f, stale, today)
     entries, omitted = coupon_report(snap["trades"], today, deferred)
     p = position(funds, snap["trades"], min(today, start.date()))
     if deferred:
         p.update(book=None, remaining=None, projected=None, sells=None)
     return {
         "asof": snap["at"],
+        "audit": dict(funds=sum(bool(f["audit"]) for f in funds),
+                      lots=sum(len(f["lots"]) for f in funds if f["audit"]),
+                      flagged=[f["code"] for f in funds if f["audit"] and f["audit"]["warnings"]]),
         "pendingChecks": sorted(deferred),
         "lastComplete": snap.get("lastComplete", snap["at"]),
         "now": now.isoformat(timespec="seconds"),
@@ -1007,7 +1188,7 @@ def dashboard(snap, now, broken=False):
         "allocation": allocation(p, snap.get("accountTotal")),
         "closed": not market.open(today),
         "trade": str(trade),
-        "calendar": timeline,
+        "calendar": plan_calendar(funds, market, today),
         "coupons": entries,
         "couponOmissions": omitted,
         "historyStart": snap["from"],

@@ -83,7 +83,7 @@ const esc = (x) =>
   );
 const pages = { today: "今日操作", funds: "我的持仓", calendar: "赎回日历", gift: "红包收益" };
 const labels = {
-  ready: "现在可申请",
+  ready: "可免赎",
   pending: "处理中",
   wait: "未到期",
   small: "不足起赎",
@@ -170,9 +170,11 @@ let view = {},
   period = "month",
   pick = "",
   detail = "",
-  loading = false,
+  sending = false,
+  subscription,
+  retryTimer,
+  retryDelay = 3000,
   offline = false,
-  lastRender = "",
   toastTimer;
 const btn = (k, label, cl = "link") =>
   '<button class="' + cl + '" data-do="' + esc(k) + '">' + label + "</button>";
@@ -310,6 +312,9 @@ const card = (k, title, val, caption, ic, color, hero = false) =>
   "</small>" +
   (k ? "</button>" : "</div>");
 const progressHelp = "普通基金每天按北京时间 15:00 更新进度，零点不变。以 7 天免赎为例，最早提交日的前一天 15:00 从 5/7 变为 6/7，刷新核实可申请后才显示 7/7。持有期存单按合同期限计算。点开计划可查看实际持有天数。";
+// An old result can still be shown as of its sync. A sync that was already
+// inconsistent when it finished has no checked plan to fall back to.
+const hasCheckedPlans = () => !d.stale || !!d.plansAsOf;
 const pastCutoff = (now) => now?.slice(11, 13) >= "15";
 // Both dates are Beijing calendar dates from the server. Parse date-only ISO
 // strings so the browser's timezone and daylight saving time cannot shift a day.
@@ -319,11 +324,11 @@ const daysBefore = (date, n) => new Date(Date.parse(date) - n * 86400000).toISOS
 // 仅用于展示，不参与持有期、费率或份额计算。详见 ../docs/免赎时间与进度.md。
 function submissionProgress(l, f, p) {
   if (!f.days || !p || p.provisional || l.provisional) return null;
-  if (!d.stale && (p.kind === "ready" || canApply(p))) return f.days;
+  if (hasCheckedPlans() && (p.kind === "ready" || canApply(p))) return f.days;
   if (p.kind !== "wait" || !p.day) return null;
   if (f.staged) return l.age < f.days ? l.age : null;
   const distance = daysBetween(day, p.day);
-  if (!(distance >= 0)) return null;
+  if (!Number.isFinite(distance) || (distance < 0 && !d.plansAsOf)) return null;
   const remaining = distance + (pastCutoff(d.now) ? 0 : 1);
   return Math.max(0, f.days - Math.max(1, remaining));
 }
@@ -356,8 +361,8 @@ function pending() {
 }
 // These dated estimates still require confirmation in the fund app. They
 // never raise the verified cap or become an executable redemption quote.
-const appPlan = (f) => !d.stale && f.plans?.find((p) => p.appEstimate);
-const canApply = (p) => !d.stale && p.kind === "check" && p.sync && p.canApply === true;
+const appPlan = (f) => hasCheckedPlans() && f.plans?.find((p) => p.appEstimate);
+const canApply = (p) => hasCheckedPlans() && p.kind === "check" && p.sync && p.canApply === true;
 const applicationPlan = (f) => f.plans?.find(canApply);
 const separateNote = (count) => count ? ' · <span class="syncCount">另 ' + count + ' 只未计入</span>' : "";
 function saleCard(sales) {
@@ -375,6 +380,7 @@ function saleCard(sales) {
 }
 function stats() {
   const live = d.funds.filter((f) => f.cap > 0),
+    partial = d.pendingChecks?.length || d.funds.some((f) => f.audit?.failed),
     estimates = d.funds.map(appPlan).filter(Boolean),
     separate = d.funds.filter(applicationPlan).length,
     futureDelayed = new Set(d.calendar.slice(0, 7).flatMap((x) => x.syncEvents || []).map((e) => e.code)).size,
@@ -387,10 +393,10 @@ function stats() {
     '<section class="grid metrics">' +
     card(
       "ready",
-      d.pendingChecks?.length ? "当前可免赎估值小计" : "当前可免赎估值",
-      d.stale || live.some((f) => !f.nav) || estimateValue == null
+      (d.stale ? "上次" : "当前") + "可免赎估值" + (partial ? "小计" : ""),
+      !hasCheckedPlans() || live.some((f) => !f.nav) || estimateValue == null
         ? null : sum(live, (f) => f.freeValue) + estimateValue,
-      d.stale ? "同步后重新计算" : (estimates.length
+      !hasCheckedPlans() ? "同步后重新计算" : (estimates.length
         ? (live.length + estimates.length) + " 只基金 · " + estimates.length + " 只需 App 核实"
         : live.length ? live.length + (separate ? " 只已计入" : " 只基金符合条件") : "暂无已核实的免赎份额") +
         separateNote(separate),
@@ -400,7 +406,7 @@ function stats() {
     ) +
     card(
       "calendar",
-      d.pendingChecks?.length ? "未来 7 天新增免赎小计" : "未来 7 天新增免赎金额",
+      partial ? "未来 7 天新增免赎小计" : "未来 7 天新增免赎金额",
       forecast(near),
       new Set(near.map((e) => e.code)).size +
         " 只基金 · " +
@@ -467,7 +473,8 @@ function earlyEstimate(l, expanded = false, showDate = false) {
     "实际红包羊毛按本批红包减去预计赎回费计算，最终费用以赎回确认为准。</small></div>"
   );
 }
-const planKey = (p) => p.day || p.kind;
+// Several independent purchases can be ready or fall on the same day.
+const planKey = (p) => (p.day || p.kind) + (p.batch == null ? "" : "-" + p.batch);
 function submissionTime(date, staged, showToday = false) {
   if (!date) return "日期待核实";
   return (showToday && date === day ? "今天" : md(date)) + (staged ? " 解锁" : " 15:00 后");
@@ -477,13 +484,12 @@ function planQty(p) {
   return num(p.qty) + " 份" + (p.carry ? " · 含尾仓 " + num(p.carry) + " 份" : "");
 }
 function planValuation(f, p) {
-  if (p.sync && p.kind === "check" && d.stale)
+  if (p.sync && p.kind === "check" && !hasCheckedPlans())
     return '<span class="planValue"><b>待刷新</b></span>';
   if (f.balance?.kind === "gap")
     return '<span class="planValue"><b>暂不估算</b><small>未计入合计</small></span>';
-  // Only the ready plan uses the current cap. Each future plan has its own calendar value.
-  const value = p.kind === "ready" ? f.freeValue : p.value;
-  const amount = p.kind === "small" ? "—" : value == null ? "待核实" : cash(value);
+  const value = p.kind === "ready" && p.batch == null ? f.freeValue : p.value;
+  const amount = p.refresh ? "待刷新" : p.kind === "small" ? "—" : value == null ? "待核实" : cash(value);
   return (
     '<span class="planValue"><b class="amount">' + amount + "</b>" +
     (p.qty == null ? "" : "<small>" + planQty(p) +
@@ -497,20 +503,21 @@ function planDates(lots) {
   return when + " 确认" + (lots.length > 1 ? " · 合并 " + lots.length + " 笔" : "");
 }
 function planTiming(f, p, latest) {
+  if (p.refresh) return pill("请先刷新", "gray") + "<small>上次已达标</small>";
   if (p.progressOnly) return "<b>" + planTime(p) + "</b><small>请刷新核实</small>";
   if (canApply(p)) return pill(labels.ready, "ready") + "<small>预计赎回费率 0%</small>";
   if (p.sync && p.kind === "check")
-    return pill(d.stale ? "请先刷新" : "请先核实", "amber") +
-      "<small>" + (d.stale ? "数据已过期" : "在天天基金查看费用") + "</small>";
+    return pill(hasCheckedPlans() ? "请先核实" : "请先刷新", "amber") +
+      "<small>" + (hasCheckedPlans() ? "在天天基金查看费用" : "数据已过期") + "</small>";
   if (p.appEstimate)
     return pill(p.afterHours ? "盘后预计免赎" : "预计免赎", "blue") +
       "<small>" + (p.afterHours ? submissionTime(latest.early, false) : md(f.trade) + " 预计受理") + "</small>";
   if (p.kind === "ready")
-    return pill(f.staged ? "解锁免赎" : labels.ready, "ready") +
+    return pill(f.staged ? "解锁免赎" : f.separate ? "预计可免赎" : labels.ready, "ready") +
       "<small>" + submissionTime(latest.early, f.staged) + "</small>";
   if (p.kind === "check")
     return "<b>" + (p.afterHours ? "盘后待核对" : md(latest.unlock) + " 已到期") + "</b><small>" +
-      (d.stale ? "刷新核对份额" : "App 核实份额") + "</small>";
+      (hasCheckedPlans() ? "App 核实份额" : "刷新核对份额") + "</small>";
   if (!p.day) return pill(labels[p.kind], p.kind);
   if (f.staged)
     return "<b>" + md(p.day) + " 预计可赎</b>" +
@@ -526,9 +533,10 @@ function gapLabel(b) {
 }
 function statusPill(f) {
   if (f.balance?.kind === "gap") return pill("待核实", "red");
+  if (f.separate && f.cap) return pill("预计可免赎", "ready");
   if (applicationPlan(f)) return pill(labels.ready, "ready");
   if (f.status === "sync") {
-    if (d.stale) return pill("请先刷新", "gray");
+    if (!hasCheckedPlans()) return pill("请先刷新", "gray");
     if (!f.plans.some((p) => p.kind === "check")) return pill("未到免赎时间", "wait");
   }
   return pill(f.staged && f.cap ? "解锁免赎" : labels[f.status], f.status);
@@ -616,14 +624,14 @@ function planTable() {
   const rank = { ready: 0, wait: 1, small: 2, check: 3 };
   const planRank = (p) => p.appEstimate ? 0 : canApply(p) ? 0.5 : rank[p.kind];
   const rows = d.funds.flatMap((f) => {
-    if (!f.lots.length && f.balance?.kind !== "gap") return [];
-    if (d.stale && !offline && f.waitingProgress?.length) {
+    if (!f.lots.length && f.balance?.kind !== "gap" && !f.audit?.warnings.length) return [];
+    if (!hasCheckedPlans() && f.waitingProgress?.length) {
       if (mode === "ready") return [];
       return f.waitingProgress.map(({ day, lots }) => ({
         f, p: { kind: "wait", day, parts: lots.map(lot => ({ lot })), progressOnly: true },
       }));
     }
-    // An expired snapshot may still have calendar estimates, but never a live order.
+    // Keep any unresolved balance separate from the verified plan rows.
     const plans = f.issues.length && !f.plans.some((p) => p.kind === "check")
       ? [...f.plans, { kind: "check" }] : f.plans;
     return plans
@@ -651,17 +659,18 @@ function planTable() {
         items.map(planRow).join("") + controls + "</div>"
       : empty(
           mode === "ready"
-            ? d.stale
-              ? "请先刷新数据，查看当前可免赎份额"
-              : "当前没有已核实的可免赎份额"
+            ? !hasCheckedPlans() ? "请先刷新数据，查看当前可免赎份额"
+              : (d.stale ? "上次同步时" : "当前") + "没有已核实的可免赎份额"
             : "此分类暂无计划",
         )) +
-    note("每行按新增份额和参考净值估算，已扣除在途赎回。尾仓并入下一次满足起赎条件的计划。" +
+    note("每行按新增份额和参考净值估算，已扣除在途赎回。" +
+      (rows.some(({ f }) => f.separate) ? "分批列出的份额请逐笔核对卖出手续费。" : "尾仓并入下一次满足起赎条件的计划。") +
       (rows.some(({ p }) => p.sync) ? "单列估值未计入顶部合计，费用以天天基金确认页为准。" : "点击可查看每笔份额。"))
   );
 }
 function dayTiming(events) {
-  const count = events.length, unlocks = events.filter((e) => e.staged).length;
+  const funds = new Map(events.map((e) => [e.code || e, e]));
+  const count = funds.size, unlocks = [...funds.values()].filter((e) => e.staged).length;
   const mixed = unlocks > 0 && unlocks < count;
   const time = unlocks ? "预计解锁" : "15:00 后";
   return {
@@ -731,11 +740,67 @@ function mini(t) {
     "</button>"
   );
 }
+function auditLink() {
+  if (!d.audit?.funds) return "";
+  const count = d.audit.flagged.length;
+  const label = count ? count + " 只需核对" : d.stale ? "上次记录" : d.audit.lots + " 笔已核对";
+  return btn("detail:audit", icon(count ? "info" : d.stale ? "time" : "check") +
+    "免赎对账 · " + label + icon("right"), "auditLink" + (count ? " flagged" : d.stale ? " old" : ""));
+}
+function auditBanner() {
+  if (!d.audit?.flagged.length) return "";
+  const flagged = d.funds.filter((f) => f.audit?.warnings.length);
+  return '<section class="alert auditAlert" role="status"><div class="between"><b>免赎计划有 ' +
+    flagged.length + " 只基金需核对</b>" + btn("detail:audit", "查看对账明细") + "</div>" +
+    flagged.slice(0, 3).map((f) => '<div>' +
+      btn("detail:" + f.code, esc(f.name) + " " + esc(f.code)) + " · " +
+      esc(f.audit.warnings[0]) + (f.audit.failed ? "，已暂停该基金的免赎估算" : "") + "</div>").join("") +
+    (flagged.length > 3 ? "<div>另有 " + (flagged.length - 3) + " 只见对账明细</div>" : "") +
+    "</section>";
+}
+const auditLabels = {ready:"可免赎", wait:"等待中", small:"不足起赎", check:"待核实"};
+function auditList() {
+  if (!d.audit) return empty("等待同步后核对免赎计划");
+  const rows = d.funds.filter((f) => f.audit)
+    .sort((a, b) => Number(!!b.audit.warnings.length) - Number(!!a.audit.warnings.length));
+  return '<h2 id="dtitle">免赎对账</h2><p class="muted">' +
+    (d.stale ? "上次记录 · " : "") + d.audit.funds + " 只基金 · " + d.audit.lots +
+    " 笔剩余买入 · " + (d.audit.flagged.length ? d.audit.flagged.length + " 只需核对" :
+      d.stale ? "上次同步时的核对结果" : "未发现漏排或重复") + "</p>" +
+    "<p>逐笔核对剩余份额。已扣在途赎回，未确认的买入暂不计入。点击基金查看份额明细。</p>" +
+    rows.map((f) => {
+      const a = f.audit;
+      const summary = Object.entries(auditLabels).filter(([k]) => a[k] > 0)
+        .map(([k, label]) => label + " " + num(a[k]) + " 份").join(" · ");
+      return '<button class="calrow auditRow" data-do="detail:' + esc(f.code) + '">' +
+        fund(f, f.lots.length + " 笔 · " +
+          (a.remaining == null ? "剩余份额待核实" : "剩余 " + num(a.remaining) + " 份")) +
+        (summary ? '<span class="transfer">' + summary + "</span>" : "") +
+        (a.warnings.length ? '<span class="transfer auditWarning">' + esc(a.warnings.join(" · ")) + "</span>" : "") +
+        "</button>";
+    }).join("");
+}
+function auditDetails(f) {
+  const a = f.audit;
+  if (!a) return "";
+  const gaps = a.gaps.map(({lot, difference}) => "<small>第 " + (lot + 1) + " 笔 · " +
+    md(f.lots[lot].date) + " 确认 · " + (difference > 0 ? "漏排 " : "重复计入 ") +
+    num(Math.abs(difference)) + " 份</small>").join("");
+  return '<section class="reconcile"><h3>免赎份额对账</h3>' +
+    (a.remaining == null ? "<small>未找到剩余买入批次，份额待核实。</small>" :
+      '<div class="kv"><span>批次剩余合计</span><b>' + num(a.remaining) + " 份</b>" +
+      Object.entries(auditLabels).map(([k, label]) =>
+        "<span>" + label + "</span><b>" + num(a[k]) + " 份</b>").join("") + "</div>") +
+    (a.failed ? "<small>发现排期差异，已暂停该基金的免赎估算，剩余份额暂列待核实。</small>" : "") +
+    gaps +
+    (a.check && !a.failed ? "<small>待核实含需刷新、需在 App 确认或交易列表仍待同步的份额。</small>" : "") +
+    "</section>";
+}
 function home() {
   const w = pending().filter((t) => t.type !== "划转");
   const month = discountInfo(giftRows("month"));
   return (
-    stats() +
+    auditBanner() + stats() +
     '<div class="columns grid">' +
     lotRows() +
     '<div class="grid side">' +
@@ -826,7 +891,7 @@ function holdrows() {
       (tab === "all" ||
         (tab === "ready" && (appPlan(f) || applicationPlan(f))) ||
         (tab === "pending" ? f.pending.length : tab === "review"
-          ? f.issues.length || f.plans?.some((p) => p.sync && p.kind === "check" && !canApply(p))
+          ? f.issues.length || f.audit?.warnings.length || f.plans?.some((p) => p.sync && p.kind === "check" && !canApply(p))
           : f.status === tab)),
   );
   fs.sort((a, b) =>
@@ -860,7 +925,7 @@ function holdrows() {
           '"><b>' +
           (applicationPlan(f) ? num(applicationPlan(f).qty) + " 份" :
             appPlan(f) ? "预计 " + num(appPlan(f).qty) + " 份" :
-            d.stale || f.issues.length || f.status === "sync" ? "—" : num(f.cap) + " 份") +
+            !hasCheckedPlans() || f.issues.length || f.status === "sync" ? "—" : num(f.cap) + " 份") +
           "</b><small>" +
           (f.balance?.kind === "gap" ? gapLabel(f.balance) :
             applicationPlan(f) ? "预计赎回费率 0%" : appPlan(f) ? cash(appPlan(f).value) : f.cap ? cash(f.freeValue) : f.staged && f.next ? md(f.next) + " 预计解锁" :
@@ -906,7 +971,7 @@ function calendar() {
       .join("") +
     "</div>" +
     note(
-      "普通基金按最早可提交日统计，持有期存单按预计解锁日统计。尾仓随下一笔合并，已可免赎的份额不重复计算。",
+      "普通基金按最早可提交日统计，持有期存单按预计解锁日统计。已可免赎的份额不重复计算。",
     ) +
     '</section><section class="panel">' +
     hd(longDate(x.day) + " 周" + dow(x.day)) +
@@ -915,7 +980,7 @@ function calendar() {
           .map(
             (e) =>
               '<button class="calrow" data-do="detail:' +
-              e.code + "/" + e.day +
+              e.code + "/" + planKey(e) +
               '">' +
               fund(e, planQty(e)) +
               '<span class="between"><b>' +
@@ -1093,7 +1158,7 @@ function gifts() {
 function planBilling(f, p, latest) {
   if (f.staged || p.provisional || latest.provisional) return "";
   const schedule = p.kind === "wait" ? p :
-    (!d.stale && (p.kind === "ready" || canApply(p))) ? f : null;
+    (hasCheckedPlans() && (p.kind === "ready" || canApply(p))) ? f : null;
   if (!schedule?.trade || !schedule.confirm) return "";
   const days = daysBetween(latest.date, schedule.confirm);
   if (!(days > 0)) return "";
@@ -1104,12 +1169,13 @@ function planBilling(f, p, latest) {
     "<small>从申购确认日算到赎回确认日前一天。仅计入这段时间内的周末和节假日。</small>";
 }
 function planSummary(f, p) {
-  if (p.sync && p.kind === "check" && d.stale) return "";
+  if (p.sync && p.kind === "check" && !hasCheckedPlans()) return "";
   const latest = f.lots[p.parts.at(-1).lot];
-  const title = canApply(p) ? "现在可申请 · 预计赎回费率 0%" :
+  const title = p.refresh ? "上次已达标 · 请先刷新" :
+    canApply(p) ? labels.ready + " · 预计赎回费率 0%" :
     p.sync && p.kind === "check" ? "请先在天天基金核实" :
     p.appEstimate ? "预计免赎 · App 核实" : p.day ? planTime(p) + " · 预计新增" :
-    p.kind === "ready" ? "本次免赎" : p.kind === "check" ?
+    p.kind === "ready" ? (f.separate ? "本笔预计可免赎" : "本次免赎") : p.kind === "check" ?
       (p.afterHours ? "盘后" : "已到期") + " · 份额待核对" : "单独不足起赎";
   const parts = p.parts.map((part) => {
     const lot = f.lots[part.lot];
@@ -1168,7 +1234,7 @@ function details(f, selected) {
   const extraIssues = f.issues.filter((s) => s !== f.reason);
   const estimate = appPlan(f);
   const delayed = applicationPlan(f);
-  if (selected?.sync && selected.kind === "check" && d.stale) selected = null;
+  if (selected?.sync && selected.kind === "check" && !hasCheckedPlans()) selected = null;
   const afterHoursLot = estimate?.afterHours && f.lots.find((l) => l.afterHours);
   const feeRule = f.staged
     ? "最短持有 " + f.days + " 天。" +
@@ -1183,7 +1249,7 @@ function details(f, selected) {
   const included = new Map(selected?.parts.map((part) => [part.lot, part.qty]));
   const partLabel = selected?.day
     ? md(selected.day) + " 计划"
-    : selected?.kind === "small" ? "待合并" : "本次计划";
+    : selected?.kind === "small" ? (f.separate ? "单独不足起赎" : "待合并") : "本次计划";
   const dates = f.lots
     .map(
       (l, i) =>
@@ -1211,14 +1277,14 @@ function details(f, selected) {
             submissionTime(l.early, f.staged) +
             "</b><span>本批稳妥提交</span><b>" +
             md(l.safe) +
-            ' 15:00 前</b><span>此刻申请的预计计费期</span><b class="' +
+            ' 15:00 前</b><span>' + (d.stale ? "同步时" : "此刻") + '申请的预计计费期</span><b class="' +
             (l.portion ? "good" : "orange") +
             '">' +
             l.billing +
             ' 个自然日</b><span>预计赎回费率</span><b class="' +
             (l.portion ? "good" : "danger") +
             '">' +
-            (d.stale ? "待刷新" : esc(l.estimatedRate || "待核实")) +
+            (hasCheckedPlans() ? esc(l.estimatedRate || "待核实") : "待刷新") +
             "</b>"
           : "") +
         "</div>" +
@@ -1239,14 +1305,18 @@ function details(f, selected) {
     "（" +
     md(f.navDate) +
     "）</p>" +
+    (d.stale && d.plansAsOf ? note("以下为 " + longDate(d.plansAsOf) + " " +
+      d.plansAsOf.slice(11, 16) + " 的同步结果，提交前请刷新核对。") : "") +
     (selected ? planSummary(f, selected) : "") +
     (selected?.sync ? "" : '<section class="hero card"><div class="between"><b>' +
-    (f.staged && f.status === "locked" && f.next ? "下一次到期免赎" : "当前预计可免赎份额") + "</b>" +
+    (f.staged && f.status === "locked" && f.next ? "下一次到期免赎" :
+      (f.separate ? "全基金" : "") + (d.stale ? "上次" : "当前") + "预计可免赎" +
+      (f.separate ? "合计" : "份额")) + "</b>" +
     (estimate ? pill("App 核实", "blue") : statusPill(f)) +
     "</div><strong>" +
     (delayed ? num(delayed.qty) + " 份" : estimate ? num(estimate.qty) + " 份" :
       f.staged && f.status === "locked" && f.next ? md(f.next) + " 预计解锁" :
-      d.stale ? "待刷新" : f.balance?.kind === "gap" ? gapLabel(f.balance) :
+      !hasCheckedPlans() ? "待刷新" : f.balance?.kind === "gap" ? gapLabel(f.balance) :
       f.issues.length || (f.status === "sync" && f.plans.some((p) => p.kind === "check")) ?
         "待核实" : num(f.cap) + " 份") +
     "</strong><small>" +
@@ -1254,6 +1324,9 @@ function details(f, selected) {
       privateMode && f.status === "small" ? "达标部分不足最低份额" : f.reason) +
     "</small></section>") +
     balanceDetails(f) +
+    auditDetails(f) +
+    (f.separate && f.plans.length
+      ? note("按买入确认日逐笔估算，已按先进先出扣除赎回。请在天天基金选中对应份额，核对预估手续费和最低保留份额。") : "") +
     (extraIssues.length ? '<div class="alert">' + esc(extraIssues.join(" · ")) + "</div>" : "") +
     '<p class="muted">' +
     (d.stale ? "上次查询的规则 · " : "") +
@@ -1266,19 +1339,19 @@ function details(f, selected) {
     "</b><span>" + (afterHoursLot ? "合同开放日" : f.staged ? "已到解锁日" :
       f.status === "sync" ? "按费率预计达标" : "已达费率条件") + "</span><b>" +
     (afterHoursLot ? md(afterHoursLot.unlock) :
-      f.staged && f.lots.length && f.lots.every((l) => l.unlock && !l.provisional && l.unlock > day)
-      ? "尚未到期" : !d.stale && !f.issues.length && f.days ? num(f.eligible) + " 份" : "待核实") +
+      f.staged && f.lots.length && f.lots.every((l) => l.unlock && !l.provisional && l.unlock > (d.plansAsOf?.slice(0, 10) || day))
+      ? "尚未到期" : hasCheckedPlans() && !f.issues.length && f.days ? num(f.eligible) + " 份" : "待核实") +
     "</b><span>最低赎回 / 保留份额</span><b>" +
     esc(f.min || "待核实") +
     " / " +
     esc(f.keep || "待核实") +
-    (f.staged && !f.cap && !estimate ? "" : "</b><span>现在提交预计受理 / 确认</span><b>" +
+    (f.staged && !f.cap && !estimate ? "" : "</b><span>" + (d.stale ? "同步时" : "现在") + "提交预计受理 / 确认</span><b>" +
       md(f.trade) + " / " + md(f.confirm)) +
     "</b></div>" +
     (estimate ? note("平台已返回可赎分期，提交前请在天天基金 App 核对可赎份额、受理日期和赎回费。") :
       f.appCheck ? note("请在天天基金 App 核实实际可赎份额。") : "") +
     applications(f) +
-    (f.lots.length && !["sync", "gap"].includes(f.balance?.kind) && (!f.staged || f.cap)
+    (!d.stale && f.lots.length && !["sync", "gap"].includes(f.balance?.kind) && (!f.staged || f.cap)
       ? '<h3>现在申请的预计到账日期</h3><div class="kv">' +
         Object.entries(routeLabels)
           .map(
@@ -1286,13 +1359,13 @@ function details(f, selected) {
               "<span>" +
               label +
               "</span><b>" +
-              (d.stale ? "待刷新" : esc(f.arrival?.[route] || "待核实")) +
+              esc(f.arrival?.[route] || "待核实") +
               "</b>",
           )
           .join("") +
         "</div>" +
         note(
-          (!d.stale && f.arrival?.wallet && f.arrival?.fast > f.arrival.wallet
+          (f.arrival?.wallet && f.arrival?.fast > f.arrival.wallet
             ? "平台返回的极速日期晚于普通到账日，请在天天基金核实这两个日期。"
             : "按平台返回的到账日期展示。") +
             "是否支持极速赎回、何时可再次申购，以实际开通情况和可用余额为准。",
@@ -1377,6 +1450,7 @@ function saleReviews(rows) {
 }
 function showDetail(id) {
   const dlg = $("drawer");
+  const sameDetail = detail === id;
   detail = id;
   let html;
   if (id === "help" && view.demo)
@@ -1385,21 +1459,22 @@ function showDetail(id) {
       "<p>这里使用虚构的基金、份额、费率和交易。时间固定在北京时间 2026 年 6 月 10 日 10:30，演示不会登录、读取账户或自动同步。</p>" +
       "<h3>免赎进度</h3><p>" + progressHelp + "</p>" +
       "<h3>查看分批买入</h3><p>打开「演示 · 短债基金 A」。第一批买入 1,200 份，扣除在途赎回的 200 份后，剩余 1,000 份达到示例免赎条件。第二批的 400 份列在等待计划里。</p>" +
-      "<h3>试试其他页面</h3><p>在「我的持仓」筛选在途申请，在「赎回日历」点开预计免赎的批次，或在「红包收益」切换统计时段。</p>" +
+      "<h3>免赎对账</h3><p>点击「今日操作」右上方的「免赎对账」，可核对每只基金的剩余份额。演示组合中的数据均为虚构。</p><h3>试试其他页面</h3><p>在「我的持仓」筛选在途申请，在「赎回日历」点开预计免赎的批次，或在「红包收益」切换统计时段。</p>" +
       "<p>如需使用自己的账户，请按项目 README 中的说明单独启动账户模式。</p>";
   else if (id === "help")
     html =
       '<h2 id="dtitle">计算与同步说明</h2>' +
       queryReport() +
       "<h3>免赎进度</h3><p>普通基金按最早可提交时间倒推进度。" + progressHelp + "</p>" +
-      "<h3>赎回份额核对</h3><p>在途赎回只扣一次。若上一笔赎回的详情已确认、列表仍在途，助手会核对剩余批次、平台可用份额和账面金额。核对一致、当期开放赎回且预计免赎回费的份额显示「现在可申请」。估值暂不计入顶部合计，实际费用以天天基金确认页为准。差额未核清时暂停估算。赎回处理中只合计有明确份额和参考净值的在途申请，另列待核实笔数。</p>" +
-      "<h3>两个提交时间</h3><p>从申购确认日起计自然日。计费天数为赎回确认日减申购确认日。普通开放式基金按北京时间、基金确认周期及交易日历推算。</p><p>最早提交指满足费率要求的交易日前一个交易日 15:00 后，需平台允许盘后提交。稳妥提交选满期后的开放日 15:00 前。</p><h3>持有期存单</h3><p>每笔按合同推算开放日，休市顺延。若次日开放，今天 15:00 后平台已返回与到期批次相符的可赎分期，且赎回费率为零，页面会显示「盘后预计免赎」。标有 App 核实的估值只算一次，需在天天基金 App 确认可提交、受理日期和费用。</p><h3>哪些份额会计入</h3><p>按先进先出扣除已卖出、已申请赎回份额。未确认买入单列，内部划转保留原申购日期，划转未完成或确认日未到时暂停免赎提示。多账户、锁定期、费率不明和份额不匹配时，不计入可免赎总额。估值采用可获取的参考净值，未计净值变动。</p><h3>同步与隐私</h3><p>仅在北京时间周一至周五 09:40 和 15:10 自动同步，周末暂停。错过时点或同步失败后，可点击「刷新数据」或等下次定时同步。数据超过 20 分钟或跨过 15:00 后，实时免赎提示会暂停。已有授权可直接使用，需要授权时请按看板提示操作。</p><p>普通基金的稳妥日期按申购确认日加免赎天数计算，遇休市顺延。数据来自天天基金只读查询、公开费率档案和上交所休市日历。只在本机保存，未设置交易和撤单功能。红包按确认日统计，历史范围从 " +
+      "<h3>赎回份额核对</h3><p>在途赎回只扣一次。若上一笔赎回的详情已确认、列表仍在途，助手会核对剩余批次、平台可用份额和账面金额。核对一致、当期开放赎回且预计免赎回费的份额显示「可免赎」。估值暂不计入顶部合计，实际费用以天天基金确认页为准。差额未核清时暂停估算。赎回处理中只合计有明确份额和参考净值的在途申请，另列待核实笔数。</p>" +
+      "<h3>两个提交时间</h3><p>从申购确认日起计自然日。计费天数为赎回确认日减申购确认日。普通开放式基金按北京时间、基金确认周期及交易日历推算。</p><p>最早提交指满足费率要求的交易日前一个交易日 15:00 后，需平台允许盘后提交。稳妥提交选满期后的开放日 15:00 前。</p><h3>持有期存单</h3><p>每笔按合同推算开放日，休市顺延。若次日开放，今天 15:00 后平台已返回与到期批次相符的可赎分期，且赎回费率为零，页面会显示「盘后预计免赎」。标有 App 核实的估值只算一次，需在天天基金 App 确认可提交、受理日期和费用。</p><h3>哪些份额会计入</h3><p>按先进先出扣除已卖出、已申请赎回份额。未确认买入单列，内部划转保留原申购日期，划转未完成或确认日未到时暂停免赎提示。普通基金分在多个账户时，若平台总份额和可用份额与流水相符，按买入批次分别排期。当前合计只包含已达标且满足起赎要求的份额，实际费用请按所选份额核对。锁定期内、费率不明或份额不匹配时不计入。估值采用可获取的参考净值，未计净值变动。</p><h3>同步与隐私</h3><p>仅在北京时间周一至周五 09:40 和 15:10 自动同步，周末暂停。错过时点或同步失败后，可点击「刷新数据」或等下次定时同步。免赎状态、份额和估值以上次成功同步为准。超过 20 分钟、跨过 15:00 或跨日后会标注上次更新时间，提交前请刷新核对。已有授权可直接使用，需要授权时请按看板提示操作。</p><p>普通基金的稳妥日期按申购确认日加免赎天数计算，遇休市顺延。数据来自天天基金只读查询、公开费率档案和上交所休市日历。只在本机保存，未设置交易和撤单功能。红包按确认日统计，历史范围从 " +
       d.historyStart +
       ' 起。</p><a target="_blank" rel="noreferrer" class="link" href="https://www.csrc.gov.cn/shenzhen/c105614/c7521978/content.shtml">持有时间计算说明 ' +
       icon("up") +
       '</a><a target="_blank" rel="noreferrer" class="link" href="https://www.sse.com.cn/disclosure/dealinstruc/closed/">上交所休市日历 ' +
       icon("up") +
       "</a>";
+  else if (id === "audit") html = auditList();
   else if (id === "inbuy" || id === "insell" || id === "pending") {
     const label = id === "inbuy" ? "买入" : id === "insell" ? "赎回" : "";
     const ts = pending().filter((t) => !label || t.type === label);
@@ -1439,7 +1514,7 @@ function showDetail(id) {
     }
     html = details(f, f.plans.find((p) => planKey(p) === selectedKey));
   }
-  const old = dlg.open ? dlg.scrollTop : 0;
+  const old = dlg.open && sameDetail ? dlg.scrollTop : 0;
   dlg.innerHTML =
     '<button class="icon close" data-do="close" aria-label="关闭">' + icon("close") + "</button>" + html;
   if (!dlg.open) dlg.showModal();
@@ -1476,6 +1551,7 @@ function render() {
     "</button>" + action;
   if (view.login || !d) {
     $("drawer").close();
+    $("drawer").innerHTML = "";
     $("main").innerHTML =
       '<div class="blank panel"><img width="58" src="/icon.svg" alt=""><h2>' +
       (view.login ? (view.busy ? "正在确认授权" : "需要账户授权") : view.busy ? "正在准备本地看板" : "等待同步") +
@@ -1497,8 +1573,9 @@ function render() {
   day = d.now.slice(0, 10);
   const review = reviewPeriod();
   const msg = offline
-    ? "本地服务未连接。请重新打开天天基金红包助手。"
-    : view.problem || (d.stale ? "当前显示上次记录，实时免赎提示已暂停。可点击「刷新数据」重新核对。" : "");
+    ? "本地服务未连接，已保留上次记录。恢复连接后请刷新核对。"
+    : view.problem || (!hasCheckedPlans() ? "同步期间数据已过期，请刷新核对免赎份额。"
+      : d.stale ? "免赎状态、份额和估值以上次同步为准。提交前请刷新核对。" : "");
   $("main").innerHTML =
     '<div class="title between"><div class="flex"><h1>' +
     (review ? "待核实明细" : pages[page()]) +
@@ -1514,11 +1591,11 @@ function render() {
     '"></i>' +
     esc(
       view.demo ? "虚构数据 · 模拟时间 " + d.asof.slice(0, 4) + "年" + updatedAt :
-      view.busy
+      view.busy && !offline
         ? view.progress
         : (d.stale || view.limited ? "上次更新：" : partial ? "部分更新 " : "已同步 ") + updatedAt,
     ) +
-    "</div></div>" +
+    (page() === "today" ? auditLink() : "") + "</div></div>" +
     (msg ? '<div class="alert">' + esc(msg) + "</div>" : "") +
     (view.pendingUpdates?.length
       ? '<div class="banner" role="status">' + icon("info") + "<span>" +
@@ -1553,71 +1630,116 @@ function render() {
   }
   if ($("drawer").open) showDetail(detail);
 }
-async function load(action = "") {
-  if (view.demo || (loading && !action)) return;
-  loading = true;
+const headers = { "X-Fund-Day": key };
+function disconnected() {
+  if (offline) return;
+  offline = true;
+  if (d) {
+    // A transport failure says nothing about the last verified shares.
+    d = { ...d, stale: true };
+    render();
+  } else $("main").innerHTML = empty("本地连接中断，正在重试…");
+}
+async function load(signal) {
   try {
-    const headers = { "X-Fund-Day": key };
-    if (action) {
-      const r = await fetch("/api/" + action, { method: "POST", headers });
-      if (r.status === 403) {
-        location.reload();
-        return;
-      }
-      if (!r.ok) throw Error();
-    }
-    const res = await fetch("/api/view", { headers });
-    if (res.status === 403) {
-      location.reload();
-      return;
-    }
+    const res = await fetch("/api/view", { headers, signal });
+    if (res.status === 403) return location.reload();
     if (!res.ok) throw Error();
-    const next = await res.json(),
-      stamp = JSON.stringify([
-        next.busy,
-        next.progress,
-        next.problem,
-        next.pendingUpdates,
-        next.limited,
-        next.usage,
-        next.login,
-        next.data?.asof,
-        next.data?.pendingChecks,
-        next.data?.stale,
-        next.data?.trade,
-        next.data?.now.slice(0, 10),
-        pastCutoff(next.data?.now),
-      ]);
-    if (stamp !== lastRender || offline || action) {
-      const was = view.busy;
-      view = next;
-      d = view.data;
-      lastRender = stamp;
-      offline = false;
-      if (was && !next.busy && d && !view.problem && !view.limited)
-        toast(d.pendingChecks?.length ? "部分更新，仍有赎回待核对" : "持仓和交易已同步");
-      if (action === "refresh" && !view.busy && !view.limited && !view.login && !view.problem)
-        toast("刚刚已请求同步，请稍后刷新");
-      if (action && view.limited) toast("今日交易查询额度已用完，额度恢复后可手动刷新或等下次定时同步");
-      render();
+    const next = await res.json();
+    if (signal?.aborted) return;
+    const was = view.busy;
+    view = next;
+    d = view.data;
+    offline = false;
+    if (was && !view.busy && d && !view.problem && !view.limited)
+      toast(d.pendingChecks?.length ? "部分更新，仍有赎回待核对" : "持仓和交易已同步");
+    render();
+  } catch (error) {
+    if (signal?.aborted) return;
+    if (signal) throw error;
+    disconnected();
+  }
+}
+async function requestSync(action) {
+  if (view.demo || sending || view.busy) return;
+  sending = true;
+  try {
+    const res = await fetch("/api/" + action, { method: "POST", headers });
+    if (res.status === 403) return location.reload();
+    if (!res.ok) throw Error();
+    // Accepted requests wake every visible tab, including this one.
+    if (offline) return watch();
+    if (res.status === 204) {
+      await load(subscription?.signal);
+      if (view.limited) toast("今日交易查询额度已用完，额度恢复后可手动刷新或等下次定时同步");
+      else if (!view.busy && !view.login && !view.problem) toast("刚刚已请求同步，请稍后刷新");
     }
   } catch {
-    offline = true;
-    if (d) {
-      d.stale = true;
-      d.funds.forEach((f) => {
-        f.lots.forEach((l) => (l.portion = 0));
-        f.plans = [];
-        f.cap = 0;
-        f.status = "review";
-        f.reason = "等待同步";
-        f.issues = ["本地连接中断"];
-      });
-      render();
-    } else $("main").innerHTML = empty("本地连接中断，正在重试…");
+    // Never repeat a POST when its outcome is unknown.
+    watch();
   } finally {
-    loading = false;
+    sending = false;
   }
+}
+async function onNotice(event, signal) {
+  if (event.view) return load(signal);
+  if (event.clock && d) {
+    d.now = event.clock;
+    d.stale = true;
+    if (event.calendar) {
+      d.calendar = event.calendar;
+      d.closed = event.closed;
+      view.limited = event.limited;
+      view.usage = event.usage;
+    }
+    render();
+  } else if (event.progress && view.busy && view.progress !== event.progress) {
+    view.progress = event.progress;
+    render();
+  }
+}
+function stopWatching() {
+  clearTimeout(retryTimer);
+  subscription?.abort();
+  subscription = null;
+}
+async function watch() {
+  stopWatching();
+  if (view.demo || document.hidden) return;
+  subscription = new AbortController();
+  const { signal } = subscription;
+  try {
+    // A single authenticated stream. Its first notice requests the saved view.
+    const res = await fetch("/api/events", { headers, signal });
+    if (res.status === 403) return location.reload();
+    if (!res.ok) throw Error();
+    if (res.status === 204) {
+      // Offline demo: read the fixed sample once, with no persistent stream.
+      await load(signal);
+      return;
+    }
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const lines = (buffer + value).split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        if (signal.aborted) return;
+        if (!line) continue;
+        await onNotice(JSON.parse(line), signal);
+        retryDelay = 3000;
+      }
+    }
+  } catch {
+    // A hidden or replaced tab deliberately closes its stream.
+  }
+  if (signal.aborted) return;
+  stopWatching();
+  disconnected();
+  retryTimer = setTimeout(watch, retryDelay);
+  retryDelay = Math.min(60000, retryDelay * 2);
 }
 function changePage(control, target) {
   const id = control.closest(".pager").dataset.list;
@@ -1667,7 +1789,7 @@ document.addEventListener("click", (ev) => {
   if (k === "eye") {
     privateMode = !privateMode;
     saveSetting("hide", privateMode ? "1" : "0");
-  } else if (k === "refresh" || k === "login") return load(k);
+  } else if (k === "refresh" || k === "login") return requestSync(k);
   else if (k === "mode") {
     if (v !== mode) salePeriod = "today";
     mode = v;
@@ -1720,8 +1842,10 @@ function onPageChange() {
   scrollTo(0, 0);
 }
 window.addEventListener("hashchange", onPageChange);
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) load();
+document.addEventListener("visibilitychange", watch);
+window.addEventListener("pagehide", stopWatching);
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted && !subscription) watch();
 });
 document.addEventListener("DOMContentLoaded", () => {
   applyTheme();
@@ -1729,8 +1853,5 @@ document.addEventListener("DOMContentLoaded", () => {
     selectTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   });
   $("themeMode").addEventListener("change", (event) => selectTheme(event.target.value));
-  setInterval(() => {
-    if (!document.hidden && !view.demo) load();
-  }, 3000);
-  load();
+  watch();
 });

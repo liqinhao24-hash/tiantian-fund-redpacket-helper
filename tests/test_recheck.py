@@ -252,6 +252,24 @@ class Coverage(unittest.TestCase):
 
 
 class FeeAndCash(unittest.TestCase):
+    def test_inclusive_day_upper_bound_needs_continuous_matching_rates(self):
+        f = fund(100)
+        rule = f["rule"]
+        rule["fees"][0]["time"] = "持有期限 ≤ 6天"
+        for upper in ("小于等于6天", "小于7天"):
+            rule["publicFees"] = f"{upper} 1.50% 大于等于7天 0.00%"
+            for bought, rate, cap in [("12-16", "1.50%", 0), ("12-15", "0.00%", 100)]:
+                v = calculate([f], [order(bought, 100)])["funds"][0]
+                self.assertEqual((v["days"], v["lots"][0]["estimatedRate"], v["cap"]),
+                                 (7, rate, cap))
+        for public in ("小于等于5天 1.50%", "小于等于7天 1.50%", "小于等于6天 0.50%"):
+            rule["publicFees"] = public + " 大于等于7天 0.00%"
+            self.assertEqual(engine.fee_schedule(rule), [])
+        for end in (5, 7):
+            rule["fees"][0]["time"] = f"持有期限 ≤ {end}天"
+            rule["publicFees"] = f"小于等于{end}天 1.50% 大于等于7天 0.00%"
+            self.assertEqual(engine.fee_schedule(rule), [])
+
     def test_long_holds_boundaries_and_tiers(self):
         for limit, buy in ((30, "11-20"), (60, "10-21")):
             # Both limits land on Sunday 12/20. The first eligible confirmation is Monday.

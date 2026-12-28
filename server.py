@@ -7,6 +7,8 @@ import time
 import os
 import subprocess
 import secrets
+import select
+from datetime import datetime, timedelta
 import sys
 from pathlib import Path
 from paths import WINDOWS
@@ -22,12 +24,15 @@ WEB = Path(__file__).resolve().parent / "web"
 DEMO_PORT = 18372
 LIVE_PORT = 18373
 SLOTS = ("09:40", "15:10")
+AUTH_INTERVAL = 60
+PROGRESS_INTERVAL = 3
 AUTH_ERROR = "无法读取天天基金授权状态，请检查本机 ttskill 后重试。"
 
 
 class Service:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.changed = threading.Condition()
+        self.revision = 0
         self.busy = False
         self.message = ""
         self.problem = ""
@@ -36,17 +41,35 @@ class Service:
         self.lastTry = 0
         self.lastAuth = 0
         self.snap = None
+        self.prepared = None
         self.verified = False
 
+    def publish(self, snap):
+        # Use the same calculation time after a restart as at the original sync.
+        # A sync that itself crossed 15:00 still goes through the engine's checks.
+        prepared = engine.dashboard(snap, datetime.fromisoformat(snap["at"])) if snap else None
+        with self.changed:
+            self.prepared = (snap, prepared) if snap else None
+            self.snap = snap
+
     def check(self):
+        with self.changed:
+            before = (self.verified, self.login, self.snap is not None)
+            self.check_account()
+            self.lastAuth = time.monotonic()
+            if before != (self.verified, self.login, self.snap is not None):
+                self.notify()
+            return self.verified
+
+    def check_account(self):
         self.expired = False
         try:
             key = data.account()
             owner = data.load("owner")
             if key != owner:
-                self.snap = None
-            elif not self.verified:
-                self.snap = data.latest_snapshot()
+                self.publish(None)
+            elif not self.verified or self.snap is None:
+                self.publish(data.latest_snapshot())
             self.verified = True
             self.login = False
             if self.problem == AUTH_ERROR:
@@ -54,18 +77,17 @@ class Service:
         except data.LoginRequired as exc:
             self.expired = isinstance(exc, data.ExpiredLogin)
             self.login = True
-            self.snap = None
+            self.publish(None)
             self.verified = False
             self.problem = ""
         except Exception:
+            self.publish(None)
             self.problem = AUTH_ERROR
             self.login = False
             self.verified = False
-        self.lastAuth = time.monotonic()
-        return self.verified
 
     def start(self, mode):
-        with self.lock:
+        with self.changed:
             if self.busy or (mode != "login" and (self.login or data.limited())):
                 return
             if mode != "login" and time.monotonic() - self.lastTry < 10:
@@ -80,12 +102,19 @@ class Service:
             self.lastTry = time.monotonic()
             self.message = "正在检查本机授权" if mode == "login" else "正在连接天天基金"
             threading.Thread(target=self.run, args=(mode,), daemon=True).start()
+            self.notify()
+            return True
+
+    def notify(self):
+        # Record even a sync that finished before a waiting tab woke up.
+        self.revision += 1
+        self.changed.notify_all()
 
     def progress(self, label):
         self.message = label
 
     def report_failure(self, message):
-        self.problem = message + ("正在显示上次记录，实时免赎提示已暂停。" if self.snap else "")
+        self.problem = message + ("已保留上次记录，提交前请刷新核对。" if self.snap else "")
 
     def run(self, mode):
         try:
@@ -111,7 +140,10 @@ class Service:
                 ready = self.check()
             if not ready:
                 return
-            self.snap = data.synchronize(self.progress, force=True)
+            snap = data.synchronize(self.progress, force=True)
+            # Run reconciliation even when a scheduled sync has no open tab.
+            self.progress("逐笔核对剩余份额和免赎计划")
+            self.publish(snap)
             self.problem = ""
             self.login = False
             self.verified = True
@@ -121,7 +153,7 @@ class Service:
         except data.LoginRequired:
             self.login = True
             self.verified = False
-            self.snap = None
+            self.publish(None)
             self.problem = ""
         except (data.Unavailable, skill_guard.Incompatible) as e:
             self.report_failure(str(e))
@@ -129,36 +161,98 @@ class Service:
             self.report_failure("同步失败，请检查网络连接。")
             print("sync:", type(e).__name__, file=sys.stderr, flush=True)
         finally:
-            self.message = ""
-            self.busy = False
+            with self.changed:
+                self.message = ""
+                self.busy = False
+                self.notify()
 
     def refresh(self, view=False):
-        if self.busy:
-            return
-        if time.monotonic() - self.lastAuth > 60 and (view or self.login):
-            self.check()
-        if view or self.login:
-            return
+        with self.changed:
+            if self.busy:
+                return
+            if time.monotonic() - self.lastAuth >= AUTH_INTERVAL and (view or self.login):
+                self.check()
+            if view or self.login:
+                return
         now = data.clock()  # Asia/Shanghai
         if now.weekday() < 5 and now.strftime("%H:%M") in SLOTS:
             self.start("scheduled")
 
+    def notices(self, connected):
+        """Visible tabs wait for state changes. Idle timeouts only check local login."""
+        seen = previous = expires = None
+        while connected():
+            self.refresh(view=True)
+            with self.changed:
+                now = data.clock()
+                revision = self.revision
+                busy = self.busy
+                if seen != revision:
+                    # Schedule a single display change using the sync timestamp.
+                    expires = (datetime.fromisoformat(self.snap["started"]) + engine.SNAPSHOT_AGE
+                               if self.verified and self.snap else None)
+                current = (now.date(), now.hour >= 15, expires is not None and now > expires)
+                if seen != revision:
+                    event = {"view": True}
+                elif previous != current:
+                    # Keep dates correct without requesting holdings or transactions.
+                    event = {"clock": now.isoformat(timespec="seconds")}
+                    if previous[0] != current[0] and self.verified and self.prepared:
+                        snap, checked = self.prepared
+                        calendar = engine.plan_calendar(checked["funds"], engine.Market(snap["calendar"]), now.date())
+                        event.update(calendar=calendar, closed=not calendar[0]["open"],
+                                     limited=data.limited(), usage=data.usage())
+                elif busy:
+                    event = {"progress": self.message}
+                else:
+                    event = None
+                seen, previous = revision, current
+            yield event
+            boundary = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            boundary += timedelta(hours=15 if now.hour < 15 else 24)
+            if expires and expires >= now:
+                boundary = min(boundary, expires + timedelta(seconds=1))
+            # Switching tabs or hitting a display boundary must not defer the
+            # shared login check for another full minute.
+            delay = PROGRESS_INTERVAL if busy else max(0, self.lastAuth + AUTH_INTERVAL - time.monotonic())
+            timeout = min(delay, (boundary - now).total_seconds())
+            with self.changed:
+                self.changed.wait_for(lambda: self.revision != seen, timeout=timeout)
+
     def info(self):
         self.refresh(True)
-        snap = self.snap
         limited = data.limited()
-        problem = self.problem
+        usage = data.usage()
+        # Read the authorization state and the corresponding snapshot together.
+        with self.changed:
+            login = self.login
+            prepared = self.prepared if self.verified and not login else None
+            problem = self.problem
+            busy, progress = self.busy, self.message
+        result = None
+        if prepared:
+            snap, checked = prepared
+            now = data.clock()
+            asof = datetime.fromisoformat(checked["asof"])
+            # The wall clock controls freshness and the calendar window, never
+            # a fund's last reconciled status, portions, or estimated value.
+            result = dict(checked, now=now.isoformat(timespec="seconds"),
+                          plansAsOf=None if checked["stale"] else checked["asof"],
+                          stale=checked["stale"] or bool(problem) or limited or engine.expired(snap, now))
+            if now.date() != asof.date() or (now.hour < 15) != (asof.hour < 15):
+                market = engine.Market(snap["calendar"])
+                result.update(closed=not market.open(now.date()), trade=str(market.trade(now)))
+                if now.date() != asof.date():
+                    result["calendar"] = engine.plan_calendar(checked["funds"], market, now.date())
         return dict(
-            busy=self.busy,
+            busy=busy,
             limited=limited,
-            usage=data.usage(),
+            usage=usage,
+            progress=progress,
             pendingUpdates=skill_guard.pending_updates(),
-            progress=self.message,
             problem=problem,
-            login=self.login,
-            data=engine.dashboard(snap, data.clock(), bool(problem) or limited)
-            if self.verified and snap and not self.login
-            else None,
+            login=login,
+            data=result,
         )
 
     def scheduler(self):
@@ -198,10 +292,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def reply(self, code, body=b"", mime="text/plain; charset=utf-8"):
+    def headers_for(self, code, mime, length=None):
         self.send_response(code)
         self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(body)))
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        else:
+            self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -211,9 +308,25 @@ class Handler(BaseHTTPRequestHandler):
             "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; connect-src 'self'",
         )
         self.end_headers()
+
+    def reply(self, code, body=b"", mime="text/plain; charset=utf-8"):
+        self.headers_for(code, mime, len(body))
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def events(self):
+        self.close_connection = True
+        self.connection.settimeout(10)
+        self.headers_for(200, "application/x-ndjson")
+        try:
+            # On this dedicated response a readable socket means the tab left.
+            for event in self.server.service.notices(lambda: not select.select([self.connection], [], [], 0)[0]):
+                line = json.dumps(event, ensure_ascii=False).encode() if event else b""
+                self.wfile.write(line + b"\n")
+                self.wfile.flush()
+        except OSError:
             pass
 
     def valid(self):
@@ -233,11 +346,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("X-Fund-Day") != self.server.token:
                 return self.reply(403)
             return review_http.reply(self, demo=self.server.service is None)
-        if self.path == "/api/view":
+        if self.path in ("/api/view", "/api/events"):
             if self.headers.get("X-Fund-Day") != self.server.token:
                 return self.reply(403)
+            svc = self.server.service
+            if self.path == "/api/events":
+                # The demo has a fixed clock and a single read-only sample.
+                return self.events() if svc is not None else self.reply(204)
             try:
-                svc = self.server.service
                 view = svc.info() if svc is not None else self.server.sample
                 return self.reply(
                     200, json.dumps(view, ensure_ascii=False).encode(), "application/json"
@@ -271,12 +387,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/reviews/"):
             return review_http.reply(self, demo=self.server.service is None)
         if self.path == "/api/refresh":
-            svc.start("manual")
+            started = svc.start("manual")
         elif self.path == "/api/login" and svc.login:
-            svc.start("login")
+            started = svc.start("login")
         else:
             return self.reply(404)
-        self.reply(202)
+        self.reply(202 if started else 204)
 
 
 def main():

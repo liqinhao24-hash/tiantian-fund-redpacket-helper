@@ -76,7 +76,7 @@ class SafetyTests(TestCase):
                 all(lot["portion"] == 0 and lot["estimatedRate"] is None for lot in a["lots"])
             )
 
-    def test_only_verified_single_account_can_show_exemption(self):
+    def test_invalid_counts_or_unverified_multi_account_scope_block_exemption(self):
         for value in (None, 0, 2, "1", True):
             with self.subTest(value=value):
                 f = fund(100)
@@ -86,6 +86,60 @@ class SafetyTests(TestCase):
         f = fund(100)
         f["shares"]["bank_account_count"] = 2
         self.assertEqual(calculate([f], [order("12-10", 100)])["funds"][0]["cap"], 0)
+
+    def test_full_scope_separates_ready_and_upcoming_purchases_after_transfer(self):
+        tx = [order("12-10", 60, "39"), order("12-16", 60, "T1"),
+              order("12-16", 60, "T2"), order("12-16", 40, "39")]
+        for accounts, banks in [(2, 1), (2, 2), (1, 2), (2, None)]:
+            with self.subTest(accounts=accounts, banks=banks):
+                row = fund(100)
+                row["shares"].update(scope="all_share_accounts", share_account_count=accounts,
+                                     bank_account_count=banks)
+                result = calculate([row], tx)
+                (f,) = result["funds"]
+                self.assertEqual((f["status"], f["issues"], f["cap"], f["freeValue"]),
+                                 ("ready", [], 60, 60))
+                self.assertEqual([(p["kind"], p["qty"], p["batch"]) for p in f["plans"]],
+                                 [("ready", 60, 0), ("wait", 40, 1)])
+                self.assertEqual([l["portion"] for l in f["lots"]], [60, 0])
+                self.assertEqual([l["estimatedRate"] for l in f["lots"]], ["0.00%", "1.50%"])
+                self.assertEqual([p for day in result["calendar"] for p in day["events"]],
+                                 [f["plans"][1]])
+                self.assertEqual(f["next"], "2026-12-21")
+
+    def test_multiple_plans_on_same_day_have_distinct_values_and_totals(self):
+        row = fund(4)
+        row["shares"].update(scope="all_share_accounts", share_account_count=2,
+                             bank_account_count=2, reference_nav="1.005")
+        for bought, state, value in [("12-10", "ready", 4.03), ("12-18", "wait", 0)]:
+            with self.subTest(bought=bought):
+                tx = [order(bought, 1), order(bought, 3)]
+                f = calculate([row], tx)["funds"][0]
+                self.assertEqual([(p["kind"], p["batch"], p["value"]) for p in f["plans"]],
+                                 [(state, 0, 1.01), (state, 1, 3.02)])
+                self.assertEqual(f["freeValue"], value)
+                self.assertEqual(f["events"], f["plans"] if state == "wait" else [])
+
+    def test_separate_plans_respect_minimum_reservations_and_stale_data(self):
+        row = fund(100, 80)
+        row["shares"].update(scope="all_share_accounts", share_account_count=2,
+                             bank_account_count=2, has_on_way=True)
+        tx = [order("12-10", "20.5"), order("12-11", 30), order("12-18", "49.5"),
+              order("12-18", 20, "8151", True)]
+        f = calculate([row], tx)["funds"][0]
+        self.assertEqual([(p["kind"], p["qty"]) for p in f["plans"]],
+                         [("small", .5), ("ready", 30), ("wait", 49.5)])
+        self.assertEqual((f["cap"], f["freeValue"]), (30, 30))
+        old = engine.dashboard(snapshot([row], tx), at("12-18T15:25"))["funds"][0]
+        self.assertEqual(old["cap"], 0)
+        self.assertEqual([p["kind"] for p in old["plans"]], ["small", "check", "wait"])
+        self.assertTrue(old["plans"][1]["refresh"])
+        self.assertEqual([p["qty"] for p in old["events"]], [49.5])
+        for change in [dict(available_shares=81), dict(scope="current_redeemable_stages"),
+                       dict(requires_app_handling=True)]:
+            bad = dict(row, shares=dict(row["shares"], **change))
+            blocked = calculate([bad], tx)["funds"][0]
+            self.assertEqual((blocked["cap"], blocked["plans"]), (0, []))
 
     def test_new_purchase_is_counted_once_until_holding_appears(self):
         tx = [order("12-10", 99), order("12-18", 70, "22", True), order("12-18", 30, "39", True)]

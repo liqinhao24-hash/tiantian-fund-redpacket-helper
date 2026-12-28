@@ -345,13 +345,15 @@ class LedgerTests(TestCase):
     def test_sync_failure_keeps_snapshot_without_extra_retries(self):
         svc = server.Service()
         saved = {"started": self.now.isoformat()}
+        updated = dict(saved, at=self.now.isoformat(), calendar=self.m.years,
+                       trades=[], funds=[], **{"from": "2026-01-01"})
         svc.snap = saved
         with (
             patch.object(svc, "check"),
             patch("data.limited", return_value=False),
             patch("data.clock", return_value=self.now) as clock,
             patch(
-                "data.synchronize", side_effect=[data.Unavailable("暂缺持仓。"), {"updated": True}]
+                "data.synchronize", side_effect=[data.Unavailable("暂缺持仓。"), updated]
             ),
             patch.object(svc, "start") as restart,
         ):
@@ -364,7 +366,8 @@ class LedgerTests(TestCase):
                 svc.refresh(view=True)
             restart.assert_not_called()
             svc.run("manual")
-            self.assertEqual((svc.snap, svc.problem), ({"updated": True}, ""))
+            self.assertEqual((svc.snap, svc.problem), (updated, ""))
+            self.assertEqual(svc.prepared[1]["audit"]["lots"], 0)
 
     def test_quota(self):
         with (

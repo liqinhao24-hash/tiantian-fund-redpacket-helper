@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
 
-function dashboard(coupons, couponOmissions = {}) {
+function dashboard(coupons, couponOmissions = {}, browser = {}) {
   const events = {};
   const listen = (type, fn) => { events[type] = fn; };
   const sandbox = vm.createContext({
@@ -15,9 +15,12 @@ function dashboard(coupons, couponOmissions = {}) {
     events,
     document: { querySelector: () => ({}), addEventListener: listen },
     window: { addEventListener: listen },
-    setInterval() {},
+    AbortController, TextDecoderStream,
+    clearTimeout() {},
+    setTimeout() {},
     fetch: () => new Promise(() => {}),
     fixture: { coupons, couponOmissions },
+    ...browser,
   });
   vm.runInContext(source, sandbox);
   vm.runInContext('d = fixture; day = "2026-12-18"', sandbox);
@@ -58,7 +61,7 @@ function themeDashboard(dark, stored) {
       },
       addEventListener: (type, fn) => { events[type] = fn; },
     },
-    setInterval() {},
+    AbortController, clearTimeout() {},
     fetch: () => new Promise(() => {}),
   });
   const initial = root.dataset.theme;
@@ -402,6 +405,84 @@ test("同一基金的未达标批次仍可筛选，免赎和等待互不混淆",
   }
 });
 
+test("分批计划独立显示估值、日期和详情，同日达标仍只统计一只基金", () => {
+  const run = dashboard([]);
+  run(`const f={code:"000001",name:"测试债券",separate:true,days:7,cap:90,freeValue:99,
+    status:"ready",pending:[],fees:[],issues:[],lots:[],plans:[],nav:1.1};
+    d.funds=[f]; d.position={buys:0,sells:0};
+    const next="2026-12-23";
+    for(const [i,qty] of [40,50,60,70].entries()){
+      const ready=i<2;
+      f.lots.push({date:ready?"2026-12-09":day, age:ready?10:1, volume:qty,
+                   early:ready?"2026-12-14":next,portion:ready?qty:0});
+      f.plans.push({code:f.code,name:f.name,batch:i,kind:ready?"ready":"wait",day:ready?null:next,
+                    qty,value:qty*1.1,parts:[{lot:i,qty}]});
+    }
+    d.calendar=[{day:next,known:true,open:true,events:f.plans.slice(2)}]`);
+  const live = run('mode="ready";lotRows()');
+  assert.match(live, /detail:000001\/ready-0.*预计可免赎.*¥44\.00.*40\.00 份/);
+  assert.match(live, /detail:000001\/ready-1.*¥55\.00.*50\.00 份/);
+  assert.doesNotMatch(live, /¥99\.00|60\.00 份|70\.00 份/);
+  const waiting = run('mode="wait";lotRows()');
+  for (const html of [waiting, run("calendar()")]) {
+    assert.match(html, /detail:000001\/2026-12-23-2.*60\.00 份/);
+    assert.match(html, /detail:000001\/2026-12-23-3.*70\.00 份/);
+  }
+  assert.match(run("weekSide()"), /1 只基金新增达标.*143\.00/);
+  assert.match(run("stats()"), /99\.00.*1 只基金.*143\.00/);
+  assert.match(run('details(f,f.plans.find(p=>planKey(p)==="ready-1"))'),
+    /本笔预计可免赎.*50\.00 份.*全基金当前预计可免赎合计.*90\.00 份.*selectedBatch.*50\.00 份/);
+  assert.doesNotMatch(run('mode="check";lotRows()'), /detail:000001/);
+  const hidden = run('privateMode=true;mode="all";lotRows()+calendar()+details(f,f.plans[1])');
+  assert.doesNotMatch(hidden, /¥|40\.00|50\.00|60\.00|70\.00|90\.00/);
+  const stale = run(`privateMode=false; d.stale=true; f.cap=0; f.status="review";
+    f.issues=["等待刷新后核对份额"]; f.plans=f.plans.slice(1);
+    Object.assign(f.plans[0],{kind:"check",refresh:true,value:null});lotRows()`);
+  assert.match(stale, /请先刷新.*上次已达标.*待刷新.*50\.00 份/);
+  assert.doesNotMatch(stale, /预计可免赎|class="pill ready"|已到期|剩余批次/);
+});
+
+test("同一次同步的免赎状态、份额和估值在超时、跨日和断线后保持一致", async () => {
+  const run = dashboard([]);
+  run(`
+    const elements = {nav:{},tools:{},main:{},drawer:{}};
+    document.getElementById = id => elements[id];
+    document.querySelector = () => null;
+    location.hash="#today";
+    const plan={kind:"ready",qty:100,parts:[{lot:0,qty:100}]};
+    const chip={code:"900096",name:"测试指数",days:7,issues:[],plans:[plan],status:"ready",
+      cap:100,freeValue:123.45,eligible:100,nav:1.2345,pending:[],fees:[],available:100,
+      lots:[{date:"2026-12-10",early:"2026-12-15",age:9,volume:100,portion:100}]};
+    const saved = { ...d, funds:[chip], calendar:[], position:{}, stale:false,
+      asof:"2026-12-18T16:00:00+08:00" };
+    saved.now=saved.plansAsOf=saved.asof;
+    const connected = async () => ({ok:true,json:async () => ({data:{...saved}})});
+    fetch=connected;
+    mode=tab="ready";
+  `);
+  await run("load()");
+  const initial = run("planTable()+holdrows()");
+  assert.match(initial, /detail:900096\/ready.*7\/7.*class="pill ready">可免赎.*¥123\.45.*100\.00 份/);
+  for (const now of ["18T16:21:00", "19T00:01:00", "21T15:01:00"]) {
+    await run('saved.stale=true;saved.now="2026-12-' + now + '+08:00";load()');
+    assert.equal(run("planTable()+holdrows()"), initial);
+    const html = run("elements.main.innerHTML");
+    assert.match(html, /上次更新：12月18日 16:00.*以上次同步为准.*上次可免赎估值.*123\.45/);
+    assert.doesNotMatch(html, /等待刷新后核对份额|现在可申请|同步后重新计算/);
+    const detail = run("details(chip,plan)");
+    assert.match(detail, /12月18日 16:00.*上次预计可免赎份额.*100\.00 份/);
+    assert.doesNotMatch(detail, /现在提交|此刻申请|现在申请/);
+  }
+  await run("fetch=async()=>{throw Error()};load()");
+  assert.match(run("elements.main.innerHTML"), /本地服务未连接.*上次可免赎估值.*123\.45/);
+  assert.equal(run("planTable()+holdrows()"), initial);
+  assert.doesNotMatch(run("privateMode=true;stats()+planTable()+holdrows()+details(chip,plan)"), /123\.45|100\.00/);
+  await run("privateMode=false;fetch=connected;load()");
+  assert.equal(run("offline"), false);
+  assert.equal(run("planTable()+holdrows()"), initial);
+  assert.doesNotMatch(run('mode="check";planTable()'), /detail:900096/);
+});
+
 test("免赎标签下保留本次合并份额的最早提交日期，不随当天或后续批次改变", () => {
   const run = dashboard([]);
   run(`day="2026-12-21";mode="ready";
@@ -412,7 +493,7 @@ test("免赎标签下保留本次合并份额的最早提交日期，不随当�
             {date:"2026-12-18",age:4,early:"2026-12-23"}]};
     d.funds=[chip]`);
   for (const html of [run("lotRows()"), run('day="2026-12-22";privateMode=true;lotRows()')]) {
-    assert.match(html, /detail:900099\/ready.*class="pill ready">现在可申请<\/span><small>12\/21 15:00 后<\/small>/);
+    assert.match(html, /detail:900099\/ready.*class="pill ready">可免赎<\/span><small>12\/21 15:00 后<\/small>/);
     assert.doesNotMatch(html, /预计免赎|今天|12\/15 15:00|12\/23 15:00/);
   }
   assert.match(run("chip.staged=true;lotRows()"), /免赎<\/span><small>12\/21 解锁/);
@@ -444,12 +525,12 @@ test("跨周末的免赎进度跟随提交日，实际持有天数和计费区�
   assert.equal(midnight, before);
   assert.match(before, /class="planProgress">6\/7<.*今天 15:00 后/);
   assert.equal(before.match(/class="on"/g).length, 6);
-  assert.doesNotMatch(before, /prog ok|现在可申请/);
+  assert.doesNotMatch(before, /prog ok|class="pill ready"/);
   assert.equal(run('d.now=day+"T15:00:00+08:00"; planRow({f,p})'), before);
   const after = run(`
     f.confirm=p.confirm; f.trade=p.trade; p.kind="ready"; p.day=null; lot.portion=100;
     planRow({f,p})`);
-  assert.match(after, /class="planProgress">7\/7<.*prog ok.*现在可申请/);
+  assert.match(after, /class="planProgress">7\/7<.*prog ok.*可免赎/);
   assert.equal(after.match(/class="on"/g).length, 7);
   for (const [i, row] of [today,before,after].entries()) {
     assert.doesNotMatch(row, /第 [0-9]+ 天|计费区间/);
@@ -484,7 +565,7 @@ test("休市日持续打开页面，受理日和快照都没变也会在北京�
   }
 });
 
-test("盘后旧快照只显示等待进度，隐藏可申请标记、份额和估值", () => {
+test("同步期间跨过收盘且未能核实的记录只显示等待进度", () => {
   const run = dashboard([]);
   run(`
     day="2026-12-23"; d.now=day+"T15:00:00+08:00"; d.stale=true;
@@ -497,10 +578,10 @@ test("盘后旧快照只显示等待进度，隐藏可申请标记、份额和�
     const html = run('mode="' + mode + '"; planTable()');
     assert.match(html, /合并 2 笔.*class="planProgress">6\/7<.*12\/24 15:00 后.*请刷新核实/);
     assert.match(html, /12\/23 确认.*class="planProgress">2\/7<.*12\/28 15:00 后/);
-    assert.doesNotMatch(html, /prog ok|现在可申请|¥|[\d.] 份|detail:000001\//);
+    assert.doesNotMatch(html, /prog ok|class="pill ready"|¥|[\d.] 份|detail:000001\//);
   }
   assert.doesNotMatch(run('mode="ready";planTable()'), /detail:000001/);
-  assert.doesNotMatch(run('mode="all";offline=true;planTable()'), /class="planProgress"/);
+  assert.doesNotMatch(run('mode="all";offline=true;planTable()'), /class="pill ready"|¥/);
 });
 
 test("进度按计划日倒推，日历未核实或份额不足时隐藏进度", () => {
@@ -788,7 +869,7 @@ test("到期但仍需核对时只保留一行估值，不混入今日免赎", ()
   assert.match(run('cd.issues=[];cd.status="ready";cd.cap=100;check.kind="ready";lotRows()'), /解锁免赎.*12\/18 解锁/);
 });
 
-test("盘后可赎分期以免赎估值展示，保留 App 核实提醒且过期后不再报数", () => {
+test("盘后可赎分期保留上次估值和 App 核实提醒，未核实的分期不报数", () => {
   const run = dashboard([]);
   run(`
     day="2026-12-21";
@@ -810,7 +891,10 @@ test("盘后可赎分期以免赎估值展示，保留 App 核实提醒且过期
   assert.match(run('tab="ready";holdrows()'), /900005.*112\.34.*预计免赎/);
   assert.match(run('details(cd,plan)'), /12\/22 受理.*12\/23 确认.*0\.00%.*合同开放日.*12\/22/);
   assert.doesNotMatch(run('privateMode=true;mode="all";lotRows()+stats()+details(cd,plan)'),/112\.34|100\.00/);
-  assert.doesNotMatch(run('privateMode=false;d.stale=true;delete plan.appEstimate;stats()'),/112\.34/);
+  assert.match(run('privateMode=false;d.stale=true;d.plansAsOf=day+"T15:15:00";stats()'),
+    /上次可免赎估值.*112\.34.*1 只需 App 核实/);
+  assert.match(run('lotRows()'), /盘后预计免赎.*112\.34.*App 核实/);
+  assert.doesNotMatch(run('d.plansAsOf=null;delete plan.appEstimate;stats()'),/112\.34/);
   assert.match(run('lotRows()'), /盘后待核对.*刷新核对份额/);
 });
 
@@ -842,32 +926,42 @@ function reconciliationFixture() {
   return run;
 }
 
-test("列表区分现在可申请与未来免赎，详情保留尾仓和核对依据，不抬高免赎合计", () => {
+test("列表区分已核实与未来免赎，详情保留尾仓和核对依据，不抬高免赎合计", () => {
   const run = reconciliationFixture();
   const rows=run("lotRows()");
   assert.equal(rows.match(/<button class="row"/g).length,3);
-  assert.match(rows,/class="planProgress">7\/7<.*现在可申请.*预计赎回费率 0%.*¥80\.71/);
+  assert.match(rows,/class="planProgress">7\/7<.*可免赎.*预计赎回费率 0%.*¥80\.71/);
   assert.match(rows,/class="planProgress">4\/7<.*12\/24 15:00 后.*满 7 天免赎.*¥90\.00/);
   assert.match(rows,/class="planProgress">3\/7<.*12\/25 15:00 后.*满 7 天免赎.*¥120\.00/);
   assert.doesNotMatch(run("home()+holdings()+calendar()"),/待同步|已扣在途赎回/);
-  assert.match(run("details(syncFund,first)"),/现在可申请.*最早 12\/22 15:00 后/);
+  assert.match(run("details(syncFund,first)"),/可免赎.*最早 12\/22 15:00 后/);
   assert.match(run("details(syncFund,first)"),/尾仓.*0\.71 份.*列表待同步.*100\.00 份.*170\.71 份/);
   assert.match(run("details(netFund,normal)"),/已扣在途赎回.*220\.00 份.*100\.00 份.*120\.00 份/);
-  assert.match(run('mode="ready";lotRows()'),/甲债券.*现在可申请/);
+  assert.match(run('mode="ready";lotRows()'),/甲债券.*class="pill ready">可免赎/);
   assert.doesNotMatch(run('lotRows()'),/乙债券|¥90\.00/);
   assert.doesNotMatch(run('mode="check";lotRows()'),/甲债券|乙债券/);
-  assert.doesNotMatch(run('mode="wait";lotRows()'),/¥80\.71|现在可申请/);
+  assert.doesNotMatch(run('mode="wait";lotRows()'),/¥80\.71|class="pill ready"/);
   assert.doesNotMatch(run('tab="review";holdrows()'),/甲债券/);
-  assert.match(run('tab="ready";holdrows()'),/甲债券.*现在可申请/);
+  assert.match(run('tab="ready";holdrows()'),/甲债券.*class="pill ready">可免赎/);
   assert.match(run("stats()"),/当前可免赎估值.*0\.00.*另 1 只未计入.*未来 7 天新增免赎金额.*120\.00/);
   assert.doesNotMatch(run("stats()+weekSide()"),/80\.71|90\.00|210\.00/);
   assert.match(run("calendar()"),/甲债券.*¥90\.00.*15:00 后 · 单列估值/);
   assert.match(run('d.calendar[0].events.push(normal);calendar()'),/120\.00.*1 只单列/);
-  assert.doesNotMatch(run('d.stale=true;mode="all";lotRows()+details(syncFund,first)'),/现在可申请|80\.71/);
+  assert.doesNotMatch(run('d.stale=true;mode="all";lotRows()+details(syncFund,first)'),/class="pill ready"|80\.71/);
   assert.match(run('lotRows()'),/请先刷新/);
   assert.doesNotMatch(run('mode="ready";lotRows()+holdrows()'),/甲债券/);
   assert.match(run('d.stale=false;first.canApply=false;mode="check";lotRows()'),/请先核实/);
   assert.doesNotMatch(run('mode="ready";lotRows()+holdrows()'),/甲债券/);
+});
+
+test("已核对的单列估值超时后仍单列，未核实的申请仍不计入", () => {
+  const run = reconciliationFixture();
+  const rows = run('mode=tab="ready";lotRows()+holdrows()');
+  assert.equal(run('d.plansAsOf=day+"T15:25:00";d.stale=true;lotRows()+holdrows()'), rows);
+  assert.match(run("stats()"), /上次可免赎估值.*0\.00.*另 1 只未计入/);
+  assert.doesNotMatch(run("stats()"), /80\.71/);
+  assert.match(run("details(syncFund,first)"), /单列估值.*80\.71.*未计入合计/);
+  assert.doesNotMatch(run("first.canApply=false;lotRows()+holdrows()"), /甲债券/);
 });
 
 test("已知赎回按笔相加，未计入申请能从汇总卡进入核实，金额全缺时不报零", () => {
@@ -878,6 +972,45 @@ test("已知赎回按笔相加，未计入申请能从汇总卡进入核实，�
   assert.match(run('showDetail("insell");drawer.innerHTML'),/乙债券.*101\.03.*另有 1 笔待核实.*甲债券.*列表待同步/);
   assert.match(run('netFund.pending.push({date:day,type:"赎回",qty:null,value:null});stats()'),/101\.03.*另有 2 笔待核实/);
   assert.match(run('netFund.pending.shift();stats()'),/赎回处理中.*<strong>—<\/strong>.*2 笔待核实/);
+});
+
+test("免赎核对可逐只查看，过期不报实时通过，隐私模式隐藏份额", () => {
+  const run = reconciliationFixture();
+  run(`d.audit={funds:2,lots:4,flagged:[]};
+    syncFund.audit={remaining:170.71,ready:0,wait:90,small:0,check:80.71,warnings:[],gaps:[]};
+    netFund.audit={remaining:120,ready:0,wait:120,small:0,check:0,warnings:[],gaps:[]};
+    const nodes={nav:{},tools:{},main:{},drawer};
+    document.getElementById=id=>nodes[id];document.querySelector=()=>null;
+    d.now="2026-12-22T15:25:00";d.asof=d.now;location.hash="#today";`);
+  const home = run("render();nodes.main.innerHTML");
+  assert.match(home, /data-do="detail:audit".*免赎对账 · 4 笔已核对/);
+  assert.doesNotMatch(home, /auditAlert/);
+  const list = run('showDetail("audit");drawer.innerHTML');
+  assert.match(list, /2 只基金 · 4 笔剩余买入 · 未发现漏排或重复/);
+  assert.match(list, /detail:100001.*等待中 90\.00 份 · 待核实 80\.71 份/);
+  assert.match(run('showDetail("100002");drawer.innerHTML'), /免赎份额对账.*批次剩余合计.*120\.00 份.*等待中.*120\.00 份/);
+  assert.doesNotMatch(run("privateMode=true;auditList()+auditDetails(syncFund)"), /80\.71|170\.71|120\.00/);
+  const stale = run("d.stale=true;auditLink()+auditList()");
+  assert.match(stale, /上次记录.*上次同步时的核对结果/);
+  assert.doesNotMatch(stale, /未发现漏排或重复|笔已核对/);
+  assert.match(run("offline=true;auditLink()+auditDetails(netFund)"), /上次记录.*免赎份额对账/);
+});
+
+test("异常首页直接显示原因，差额可查且不会在隐私模式泄露", () => {
+  const run = reconciliationFixture();
+  run(`d.audit={funds:1,lots:3,flagged:["100001"]};
+    syncFund.name="甲债券<测试>";
+    syncFund.audit={remaining:170.71,ready:0,wait:0,small:0,check:170.71,failed:true,
+      warnings:["剩余批次未完整排期","同一批次份额重复计入"],
+      gaps:[{lot:0,difference:0.71},{lot:1,difference:-0.71}]}`);
+  const alert = run("auditBanner()+auditList()");
+  assert.match(alert, /查看对账明细.*甲债券&lt;测试&gt; 100001.*剩余批次未完整排期.*暂停.*同一批次份额重复计入/);
+  assert.doesNotMatch(alert, /<测试>/);
+  assert.match(run("auditDetails(syncFund)"), /12\/15 确认 · 漏排 0\.71 份.*12\/17 确认 · 重复计入 0\.71 份/);
+  assert.doesNotMatch(run("privateMode=true;auditBanner()+auditList()+auditDetails(syncFund)"),/0\.71|170\.71/);
+  assert.match(run('syncFund.audit.warnings=["无法识别赎回费率格式"];syncFund.audit.failed=false;auditBanner()'),
+    /无法识别赎回费率格式/);
+  assert.doesNotMatch(run("auditBanner()"), /已暂停/);
 });
 
 test("部分更新标明待核对代码、完整同步时间和小计，恢复后撤下提示", () => {
@@ -949,6 +1082,33 @@ test("离线演示每页标明虚构数据，隐藏登录与刷新，并提供�
   assert.doesNotMatch(run("elements.drawer.innerHTML"), /https?:/);
 });
 
+test("离线演示只读取一次虚构组合，前后台切换不订阅通知或发起同步", async () => {
+  const calls = [];
+  const run = dashboard([], {}, {
+    async fetch(url) {
+      calls.push(url);
+      if (url === "/api/events") return {ok: true, status: 204};
+      return {ok: true, json: async () => ({
+        demo: true, data: {asof: "2026-06-10T10:30:00+08:00", now: "2026-06-10T10:30:00+08:00",
+          funds: [], calendar: [], position: {}, coupons: [], couponOmissions: {}}
+      })};
+    }
+  });
+  run(`
+    const nodes = {nav: {}, tools: {}, main: {}, drawer: {}};
+    document.getElementById = id => nodes[id];
+    document.querySelector = () => null;
+    location.hash = "#today";
+  `);
+  await run("watch()");
+  assert.match(run("nodes.main.innerHTML"), /虚构数据 · 模拟时间/);
+  await run("document.hidden=true;events.visibilitychange()");
+  await run("document.hidden=false;events.visibilitychange()");
+  await run('requestSync("refresh")');
+  await run('requestSync("login")');
+  assert.deepEqual(calls, ["/api/events", "/api/view"]);
+});
+
 test("按授权状态提示操作，不把首次使用误报为过期", () => {
   const run = dashboard([]);
   run(`
@@ -964,4 +1124,99 @@ test("按授权状态提示操作，不把首次使用误报为过期", () => {
   assert.doesNotMatch(run("view.busy = true; render(); elements.main.innerHTML"), /data-do="login"/);
   assert.match(run("view = {login:false}; render(); elements.main.innerHTML"), /等待同步/);
   assert.match(run("elements.tools.innerHTML"), /data-do="refresh"/);
+});
+
+test("前台只按事件读取持仓，同步进度、时间提示和后台空闲均不重复拉取", async () => {
+  let controller, signal, busy = false, loggedOut = false;
+  const calls = [], timers = [];
+  const run = dashboard([], {}, {
+    setInterval() { throw new Error("unexpected interval"); },
+    setTimeout(fn, ms) { timers.push(ms); },
+    async fetch(url, options) {
+      calls.push(url);
+      if (url === "/api/events") {
+        signal = options.signal;
+        return new Response(new ReadableStream({
+          start(c) {
+            controller = c;
+            signal.addEventListener("abort", () => c.close());
+          }
+        }));
+      }
+      if (url === "/api/refresh") return {ok:true, status:202};
+      assert.equal(url, "/api/view");
+      return {ok:true, json:async () => ({
+        busy, progress:busy ? "正在连接" : "", login:loggedOut,
+        data:loggedOut ? null : {asof:"2026-12-18T10:00:00+08:00", now:"2026-12-18T10:00:00+08:00",
+          plansAsOf:"2026-12-18T10:00:00+08:00", funds:[], position:{}, calendar:[], coupons:[], couponOmissions:{}}
+      })};
+    }
+  });
+  run(`
+    const elements = {nav:{},tools:{},main:{},drawer:{close(){this.open=false}},
+      toast:{classList:{add(){},remove(){}}}};
+    document.getElementById=id=>elements[id];document.querySelector=()=>null;
+    location.hash="#today"; document.hidden=false;
+  `);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const send = async chunk => {
+    controller.enqueue(new TextEncoder().encode(chunk));
+    await settle();
+  };
+  const show = () => run('document.hidden=false;events.visibilitychange()');
+  const hide = () => run('document.hidden=true;events.visibilitychange()');
+  const reads = () => calls.filter(x => x === "/api/view").length;
+  const first = show();
+  await send('{"vi');
+  await send('ew":true}\n');
+  assert.equal(reads(), 1);
+  await send('\n'.repeat(240) + '{"clock":"2026-12-18T10:20:01+08:00"}\n');
+  assert.equal(reads(), 1);
+  assert.match(run("elements.main.innerHTML"), /上次更新/);
+  assert.deepEqual(timers, []);
+  await run('requestSync("refresh")');
+  busy = true;
+  await send('{"view":true}\n');
+  assert.equal(reads(), 2);
+  await send('{"progress":"核对份额"}\n{"progress":"准备对账"}\n');
+  assert.match(run("elements.main.innerHTML"), /准备对账/);
+  assert.equal(reads(), 2);
+  busy = false;
+  await send('{"view":true}\n');
+  assert.equal(reads(), 3);
+  assert.doesNotMatch(run("elements.main.innerHTML"), /准备对账/);
+  await hide();
+  assert.equal(signal.aborted, true);
+  await first;
+  assert.equal(reads(), 3);
+  const second = show();
+  await send('{"view":true}\n');
+  assert.equal(reads(), 4);
+  run('elements.drawer.innerHTML = "历史份额"; elements.drawer.open = true');
+  loggedOut = true;
+  await send('{"view":true}\n');
+  assert.equal(run('d'), null);
+  assert.equal(run("elements.drawer.innerHTML"), "");
+  assert.match(run("elements.main.innerHTML"), /需要账户授权/);
+  await hide();
+  await second;
+  assert.equal(calls.filter(x=>x==="/api/refresh").length, 1);
+  assert.equal(calls.filter(x=>x==="/api/events").length, 2);
+  assert.deepEqual(timers, [2900]); // 同步成功提示的自动隐藏
+});
+
+test("断流后只重连通知，不重复发起手动同步，隐藏页面取消重试", async () => {
+  const calls = [], timers = new Map();
+  const run = dashboard([], {}, {
+    async fetch(url) { calls.push(url); throw Error("offline"); },
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(id) { timers.delete(id); }
+  });
+  run('document.getElementById=()=>({});d=null;document.hidden=false');
+  await run('requestSync("refresh")');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls, ["/api/refresh","/api/events"]);
+  assert.deepEqual([...timers.values()], [3000]);
+  await run("document.hidden=true;events.visibilitychange()");
+  assert.equal(timers.size, 0);
 });

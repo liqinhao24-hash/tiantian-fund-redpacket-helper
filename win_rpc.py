@@ -96,9 +96,10 @@ def calculate():
     data.DB = data.ROOT / "account.sqlite3"
     svc = server.Service()
     started = False
+    notices = None
 
     def dispatch(msg):
-        nonlocal started
+        nonlocal started, notices
         action = msg["op"]
         if action == "probe" and not started:
             # Confirm the sandbox can use its own scratch directory but not a sibling.
@@ -129,11 +130,14 @@ def calculate():
             raise PermissionError
         if action == "info":
             return svc.info()
+        if action == "notice":
+            if msg["reset"] or notices is None:
+                notices = svc.notices(lambda: True)
+            return next(notices)
         if action == "login_state":
             return svc.login
         if action == "manual" or (action == "login" and svc.login):
-            svc.start(action)
-            return True
+            return bool(svc.start(action))
         raise PermissionError
 
     endpoint = Endpoint(sys.stdin.buffer, sys.stdout.buffer, dispatch)
@@ -142,8 +146,49 @@ def calculate():
 
 
 class ServiceProxy:
+    _waiting = object()  # None is a valid idle heartbeat.
+
     def __init__(self, endpoint):
         self.endpoint = endpoint
+        self.changed = threading.Condition()
+        self.listeners = {}
+        self.reading = False
+        self.reset_stream = True
+
+    def notices(self, connected):
+        # Share one blocking pipe request across tabs. Keep the remaining
+        # RPC slots free for page reads, status checks and sync commands.
+        tab, waiting = object(), self._waiting
+        with self.changed:
+            self.listeners[tab] = {"view": True} if self.listeners else waiting
+        try:
+            while connected():
+                with self.changed:
+                    self.changed.wait_for(lambda: not self.reading or self.listeners[tab] is not waiting)
+                    event = self.listeners[tab]
+                    if event is waiting:
+                        self.reading = True
+                    else:
+                        self.listeners[tab] = waiting
+                if event is waiting:
+                    try:
+                        event = self.endpoint.call({"op": "notice", "reset": self.reset_stream})
+                        with self.changed:
+                            self.reset_stream = False
+                            for other, pending in self.listeners.items():
+                                if other is not tab:
+                                    # A slow tab can catch up from a single local view.
+                                    self.listeners[other] = event if pending is waiting else {"view": True}
+                    finally:
+                        with self.changed:
+                            self.reading = False
+                            self.changed.notify_all()
+                yield event
+        finally:
+            with self.changed:
+                del self.listeners[tab]
+                if not self.listeners:
+                    self.reset_stream = True
 
     def info(self):
         return self.endpoint.call({"op": "info"})
